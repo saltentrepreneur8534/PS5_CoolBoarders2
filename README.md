@@ -1,42 +1,45 @@
-# PS5_CoolBoarders2
+# PS5_CoolBoarders2 v0.2.0
 
-Native PlayStation 5 static recompilation port of **Cool Boarders 2** (USA, `SCUS-94358`) built on `CorrieDivitt/Cool-Boarders-2-recomp`, `mstan/psxrecomp`, and `mihawk-99/PS5_Vulkan` (native RADV Vulkan).
+Native PlayStation 5 static recompilation port of **Cool Boarders 2** (USA, `SCUS-94358`) featuring a **4K RADV visual overhaul** and **edge-to-edge 16:9 widescreen**, built on [`CorrieDivitt/Cool-Boarders-2-recomp`](https://github.com/CorrieDivitt/Cool-Boarders-2-recomp), [`mstan/psxrecomp`](https://github.com/mstan/psxrecomp), and [`mihawk-99/PS5_Vulkan`](https://github.com/mihawk-99/PS5_Vulkan) (native RADV Vulkan).
 
 Instead of running a software emulator, the original PS1 MIPS R3000A executable is statically recompiled ahead-of-time into C and cross-compiled directly into native PlayStation 5 AMD Zen 2 (`-march=znver2`) machine code.
 
-> **Bring Your Own Disc:** This repository and all Builder Kit releases contain **zero** copyrighted game files, BIOS dumps, generated game C code, or prebuilt `eboot.bin` binaries. You supply your own legally dumped copy of **Cool Boarders 2 (USA)** (`SCUS-94358`) and build the PS5 package locally on your machine.
+> **Bring Your Own Disc (Non-Commercial):** This repository and all Builder Kit releases contain **zero** copyrighted game files, BIOS dumps, generated game C code, or prebuilt `eboot.bin` binaries. You supply your own legally dumped copy of **Cool Boarders 2 (USA)** (`SCUS-94358`) and build the PS5 package locally on your machine.
 
 ---
 
-## v0.1.0 Release Summary (Initial Playable Direct PS1 Port)
+## v0.2.0 Release Summary (4K RADV Overhaul & Edge-to-Edge 16:9 Widescreen)
 
-Version `v0.1.0` establishes the verified, faithful PS1 baseline running natively on jailbroken PS5 hardware (tested on PS5 Firmware `13.42` via Y2JB, `kstuff`, and ShadowMountPlus):
+Version `v0.2.0` upgrades the verified `v0.1.0` PS1 baseline into a native 4K widescreen PS5 showcase (tested on PS5 Firmware `13.42` via Y2JB, `kstuff`, ShadowMountPlus, and PS5Upload):
 
-- **Native Zen 2 Execution:** Statically recompiled `SCUS_943.58` running natively with open-source **OpenBIOS** (zero proprietary Sony BIOS required).
-- **Native RADV Vulkan Rendering:** Hardware Vulkan presentation (`PSX_HAVE_VULKAN=1`) with all 9 embedded SPIR-V shaders and stock faithful PS1 presentation (`1x` internal scale, `4:3` aspect ratio).
-- **Full Audio & FMV Playback:** 21-track CD-DA music, SPU sound effects, and intro FMVs via `SDL_ps5audio` (`libSceAudioOut`).
-- **DualSense Controls:** Automatic Player 1 and Player 2 DualSense binding via `libScePad` and `input.ini`.
-- **Playable End-to-End:** Boots cleanly through logos, FMV, and title menu into full playable races with memory card saving under `/app0/saves`.
-- **PS5 Memory & Crash Hardening:** Static `.bss` reduced from `567.50 MiB` to `106.30 MiB`, 28 POSIX shims wired in `shims.c`, writable sandbox paths initialized under `/app0/userdata/`, and async-signal-safe crash backtrace logging to `/app0/userdata/boot.log`.
-
-High-resolution 4K RADV enhancements (lifted internal scale, widescreen, PGXP, real-time GPU xBR texture filtering, and post-processing) are planned for `v0.2.0+`.
+- **Edge-to-Edge 16:9 Widescreen (`CB2_WS_FRUSTUM_FIX`):** Fixes the vertical clipping bars at `12.5%` and `87.5%` screen width caused by hardcoded 4:3 frustum-plane math in `SCUS_943.58` (`func_80020E1C` -> `0x800502CC` / `0x800502D0`). Widens the 3D clipper dynamically across all nine 3D gameplay modes (`FREE`, `VS`, `HP`, `BP`, `TM`, `OMT`, `SBC1`, `SBC2`, `COMB`) and stays synced on live aspect changes, while keeping FMV and 2D screens properly pillarboxed at 4:3.
+- **Native 4K RADV Vulkan Pipeline:** Presents at `3840x2160` with `6x` internal resolution scaling by default (`6x`/`8x` override support), GPU xBR texture filtering (`geo_tex.frag`), anisotropic filtering, RDNA 2 conservative rasterization, 4K FXAA + FidelityFX CAS sharpening + bloom (`present.frag`), and FMV chroma smoothing.
+- **Safe PGXP Enhancements:** Geometry correction, perspective-correct texturing, and PGXP CPU mode enabled by default, with PGXP depth buffer kept off to avoid near-plane snow and half-pipe dropouts.
+- **Fast Loading & Native Zen 2 Execution:** `8x` virtual disc speed, fast boot, open-source **OpenBIOS** (zero proprietary Sony BIOS required), 21-track CD-DA music + SPU audio via `SDL_ps5audio`, and automatic Player 1 / Player 2 DualSense binding via `libScePad`.
+- **Self-Contained Patches & Clean-Room Builder Kit Parity:** All v0.2.0 shader, renderer, runtime, and frustum patches are tracked in `ps5/patches/v0.2.0-4k-radv-overhaul.patch` and `ps5/tools/apply-ps5-patches.py` (verified 0-diff on fresh clone), with post-codegen frustum patching (`[2.5/4]`) and `RELEASE_GATE_V020` checks built into `ps5/tools/package-builder-kit.sh`.
+- **PS5 Memory & Crash Hardening:** Static `.bss` trimmed from `567.50 MiB` to `106.30 MiB`, 28 POSIX shims wired in `shims.c`, writable sandbox paths under `/app0/userdata/`, and async-signal-safe crash backtrace logging to `/app0/userdata/boot.log`.
 
 ---
 
 ## Requirements
 
-- A jailbroken PlayStation 5 capable of running unsigned homebrew apps (tested on FW `13.42` with ShadowMountPlus and PS5Upload).
+- A jailbroken PlayStation 5 capable of running unsigned homebrew apps (tested on FW `13.42` with Y2JB, `kstuff`, ShadowMountPlus, and PS5Upload).
 - Your own legally dumped **Cool Boarders 2 (USA)** (`SCUS-94358`) multi-track BIN/CUE dump (21 tracks total):
   - `Cool Boarders 2 (USA).cue`
   - `Cool Boarders 2 (USA) (Track 01).bin` through `Track 21.bin`
   - Track 01 expected digests: `154,759,248` bytes | MD5 `641ea195e364eca98579f9a47cf0c796` | SHA-1 `a6e71a783e06e6862c2d406eb8dc885201aa6108` | CRC32 `467c37cd`
-- **To use the Builder Kit:** Linux (`x86_64`) or Windows 10/11 with WSL2 (Ubuntu) + Python 3 (`python3`).
+- **To use the Builder Kit:** Linux (`x86_64`) or Windows 10/11 with WSL2 (Ubuntu) + `clang`, `lld`, `llvm`, and `python3`:
+
+```bash
+sudo apt update && sudo apt install -y clang lld llvm python3
+```
 
 ---
 
-## Quick Start: Using the Builder Kit
+## Quick Start: Using the Builder Kit (v0.2.0)
 
-1. Download `PS5_CoolBoarders2-BuilderKit-Linux-v0.1.0.zip` from the **Releases** page and extract it.
+1. Download **`PS5_CoolBoarders2-BuilderKit-Linux-v0.2.0.zip`** from the [**Releases**](https://github.com/saltentrepreneur8534/PS5_CoolBoarders2/releases/tag/v0.2.0) page and extract it.
+   - **SHA-256:** `fa25bf306a495089c4784ffbdea98ca2c56ccdaf501a419138f000add6efc0fe` (`96,091,466` bytes)
 2. Copy your entire 21-track **Cool Boarders 2 (USA)** dump (`.cue` + all 21 `.bin` files) into the kit's `disc/` folder.
 3. Run the builder:
    - **Windows (WSL2):** Double-click `build.cmd` (or run `build.cmd` from Command Prompt).
@@ -47,7 +50,7 @@ High-resolution 4K RADV enhancements (lifted internal scale, widescreen, PGXP, r
 dist/PPSA99396/
 ```
 
-The Builder Kit verifies your disc, extracts `SCUS_943.58`, translates it into C locally via `psxrecomp-game`, compiles only those 18 generated C files with the bundled PS5 Zen 2 toolchain, links them against the clean prebuilt runtime + RADV + SDL3 libraries, signs `eboot.bin`, and stages your disc tracks, OpenBIOS, configs, and `sce_sys` metadata into `dist/PPSA99396/`.
+The Builder Kit verifies your disc, extracts `SCUS_943.58`, translates it into C locally via `psxrecomp-game`, applies the `func_80020E1C` widescreen frustum fix (`[2.5/4]`), compiles those 18 generated C files with the bundled PS5 Zen 2 toolchain, links them against the clean prebuilt 4K RADV runtime + SDL3 libraries, signs `eboot.bin`, and stages your disc tracks, OpenBIOS, `v0.2.0` configs (`game.toml`, `input.ini`), and `sce_sys` metadata into `dist/PPSA99396/`.
 
 ---
 
@@ -60,7 +63,7 @@ The Builder Kit verifies your disc, extracts `SCUS_943.58`, translates it into C
 ```
 
 2. Mount and launch **Cool Boarders 2** (`PPSA99396`) from the PS5 home screen using your homebrew mounter (such as ShadowMountPlus).
-3. On future updates, overwrite updated files (such as `eboot.bin` or `game.toml`) without touching `/data/homebrew/PPSA99396/saves`.
+3. When upgrading from `v0.1.0` to `v0.2.0`, overwrite both `eboot.bin` and `game.toml` inside `/data/homebrew/PPSA99396/` (keeping `/data/homebrew/PPSA99396/saves` intact).
 
 ---
 
@@ -81,32 +84,44 @@ Mappings can be customized in `PPSA99396/input.ini`.
 
 ## Building From Full Source (Developers)
 
-If you want to rebuild the entire runtime, SDL3, and RADV stack from source on Linux/WSL2:
+If you want to rebuild the entire runtime, shaders, SDL3, and RADV stack from source on Linux/WSL2:
 
 1. Clone and build [`mihawk-99/PS5_Vulkan`](https://github.com/mihawk-99/PS5_Vulkan) (providing `ps5-payload-sdk`, `radv-release`, `libc.prx`, and `ps5-native-tool`) alongside this repo at `../PS5_Vulkan`.
 2. Clone [`CorrieDivitt/Cool-Boarders-2-recomp`](https://github.com/CorrieDivitt/Cool-Boarders-2-recomp) (commit `8bf4ac4`) with its `psxrecomp` submodule (`b263b85`) into `.deps/cb2-upstream`.
 3. Place your 21-track *Cool Boarders 2 (USA)* dump into `.deps/cb2-upstream/disc/`, build the host `psxrecomp-game` tool, and generate `.deps/cb2-upstream/generated/SCUS_943.58_*.c`.
-4. Run `bash ps5/tools/build.sh` to patch upstream sources (`apply-ps5-patches.py`), cross-compile, link, and sign `dist/PPSA99396/eboot.bin`.
-5. Run `bash ps5/tools/package-builder-kit.sh 0.1.0` to package a clean-room Builder Kit ZIP.
+4. Run `bash ps5/tools/build.sh` to apply all PS5 and v0.2.0 4K RADV/frustum patches (`apply-ps5-patches.py` + `ps5/patches/v0.2.0-4k-radv-overhaul.patch`), cross-compile, link, and sign `dist/PPSA99396/eboot.bin`.
+5. Run `bash ps5/tools/package-builder-kit.sh 0.2.0` to verify the release gate and package a clean-room Builder Kit ZIP.
 
-See [`SAVE_STATE.md`](SAVE_STATE.md) for the complete technical architecture, every PS5 bring-up fix, and exact reproduction details.
+See [`SAVE_STATE.md`](SAVE_STATE.md) for the complete technical architecture, every PS5 bring-up and v0.2.0 engineering fix, and exact reproduction metrics.
 
 ---
 
 ## Troubleshooting
 
-- **Startup or runtime diagnostics:** Check `/data/homebrew/PPSA99396/userdata/boot.log` on the PS5. If a signal crash ever occurs, `startup.c` writes the signal number, fault address, and frame-pointer backtrace directly to that log.
+- **Startup or runtime diagnostics:** Check `/data/homebrew/PPSA99396/userdata/boot.log` on the PS5. A healthy v0.2.0 boot logs `[video] scale=6x ir=-106 aspect=16:9 texfilter=3 geom=1 persp=1` and `[vk] swapchain=3840x2160 scale=6x texfilter=3 conservative_rast=1`. If a signal crash ever occurs, `startup.c` writes the signal number, fault address, and frame-pointer backtrace directly to that log.
+- **Game still renders in 4:3 after upgrading from v0.1.0:** Make sure you updated `/data/homebrew/PPSA99396/game.toml` alongside `eboot.bin`.
 - **Disc verification failed:** Confirm you have the exact 21-track **Cool Boarders 2 (USA)** (`SCUS-94358`) Redump-format BIN/CUE set and that all filenames match the `.cue` sheet inside `disc/`.
 
 ---
 
-## Credits & Legal
+## Credits & Acknowledgments
 
-- **CorrieDivitt & contributors:** [`Cool-Boarders-2-recomp`](https://github.com/CorrieDivitt/Cool-Boarders-2-recomp)
-- **mstan & contributors:** [`psxrecomp`](https://github.com/mstan/psxrecomp)
-- **Mihawk-99:** [`PS5_Vulkan`](https://github.com/mihawk-99/PS5_Vulkan), PS5 RADV integration, and PS5 SDL3 platform drivers
-- **John Törnblom:** [`ps5-payload-dev/sdk`](https://github.com/ps5-payload-dev/sdk)
-- **PCSX-Redux authors:** OpenBIOS
-- **SDL contributors:** SDL3
+This PS5 port stands on the work of the following upstream projects and developers:
 
-See [`LICENSING.md`](LICENSING.md) and the `licenses/` folder for complete license texts and non-commercial terms.
+- **CorrieDivitt & contributors:** [`Cool-Boarders-2-recomp`](https://github.com/CorrieDivitt/Cool-Boarders-2-recomp) (commit `8bf4ac4`) — *Cool Boarders 2* static recompilation config, Ghidra function seeds, and title mods
+- **mstan & contributors:** [`psxrecomp`](https://github.com/mstan/psxrecomp) (commit `b263b85`) — PS1 MIPS-to-C static recompiler, runtime, and Vulkan renderer
+- **Mihawk-99 & Mesa contributors:** [`PS5_Vulkan`](https://github.com/mihawk-99/PS5_Vulkan) & PS5_Mesa (RADV) — native PS5 RDNA 2 Vulkan driver, platform glue, and PS5 SDL3 video/audio/joystick drivers
+- **John Törnblom & contributors:** [`ps5-payload-dev/sdk`](https://github.com/ps5-payload-dev/sdk) — PS5 cross-compilation toolchain (`prospero-clang`, `prospero-lld`) and PRX stubs
+- **PCSX-Redux authors:** [`OpenBIOS`](https://github.com/grumpycoders/pcsx-redux) — clean-room open-source PS1 BIOS
+- **SDL contributors:** [`SDL3`](https://github.com/libsdl-org/SDL) — cross-platform media abstraction layer
+- **PS5 Homebrew Community:** Y2JB, `kstuff`, ShadowMountPlus, and PS5Upload developers for making native homebrew testing on PS5 possible
+
+---
+
+## Legal Notice & Licensing
+
+- **No Copyrighted Assets:** This repository and all Builder Kit archives contain zero copyrighted PlayStation disc images, extracted game binaries (`SCUS_943.58`), generated game C sources, compiled PS5 `eboot.bin` executables, or proprietary Sony BIOS dumps. You must provide your own legally dumped copy of **Cool Boarders 2 (USA)** (`SCUS-94358`), and you must not redistribute your locally compiled `eboot.bin` or `PPSA99396` package.
+- **Non-Commercial Use Only:** Because upstream `Cool-Boarders-2-recomp` and `psxrecomp` are licensed under the **PolyForm Noncommercial License 1.0.0**, this project, its Builder Kits, and any compiled builds produced with it are strictly for **non-commercial** personal use. The original PS5 port glue in this repository is licensed under the MIT License (`LICENSE`).
+- **Trademarks:** PlayStation, PS1, PS5, DualSense, and *Cool Boarders 2* are trademarks or registered trademarks of Sony Interactive Entertainment Inc., UEP Systems, or their respective owners. This project is an independent, unofficial homebrew effort and is not affiliated with, sponsored by, or endorsed by any rights holder.
+
+See [`LICENSING.md`](LICENSING.md) and the [`licenses/`](licenses/) directory for complete component license texts and third-party notices.

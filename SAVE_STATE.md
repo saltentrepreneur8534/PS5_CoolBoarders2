@@ -1,6 +1,6 @@
-# PS5_CoolBoarders2 Master Technical Report & Save State (v0.1.0)
+# PS5_CoolBoarders2 Master Technical Report & Save State (v0.2.0)
 
-This document records the exact engineering decisions, root causes, patches, upstream commits, and build parameters required to reproduce the playable **v0.1.0** PS5 port of **Cool Boarders 2 (USA, SCUS-94358)** from scratch.
+This document records the exact engineering decisions, root causes, patches, upstream commits, and build parameters required to reproduce the **v0.2.0** 4K RADV + edge-to-edge 16:9 widescreen PS5 port of **Cool Boarders 2 (USA, SCUS-94358)** from scratch.
 
 ---
 
@@ -17,84 +17,74 @@ This document records the exact engineering decisions, root causes, patches, ups
 
 ---
 
-## 2. Engineering Log: Root Causes & Fixes That Made v0.1.0 Work
-
-Every failure encountered during PS5 bring-up fell into six layers:
+## 2. Engineering Log: Root Causes & Fixes (v0.1.0 -> v0.2.0)
 
 ### 2.1 Static `.bss` Memory Footprint (567.50 MiB -> 106.30 MiB)
 - **Symptom:** Immediate PS5 kernel panic on launch before user code ran.
-- **Root Cause:** Desktop diagnostic ring buffers in `psxrecomp` (27 macros across 18 runtime headers/sources such as `FNTRACE_RING_CAP`, `SIO_TRACE_CAP`, `SIO_IRQ_RING_CAP`, `DEVTRACE_RING_CAP`, `SPU_EVENT_CAP`, `REC_CAP`) inflated static `.bss` to `567.50 MiB`, exceeding the PS5 title static segment limit.
-- **Fix:** Wrapped all 27 desktop ring-buffer capacity macros with `#if defined(PS5)` shrinking each to `256` / `256u` (preserving multi-line C block comments in `device_trace.c` and `parity_trace.c`), cutting `.bss` by 81% to `106.30 MiB`. Set `kernel.flexibleMemorySize` to `1073741824` (1 GiB) in `ps5/sce_sys/param.json`.
+- **Root Cause:** Desktop diagnostic ring buffers in `psxrecomp` (27 macros across 18 runtime headers/sources) inflated static `.bss` to `567.50 MiB`, exceeding the PS5 title static segment limit.
+- **Fix:** Wrapped all 27 desktop ring-buffer capacity macros with `#if defined(PS5)` shrinking each to `256` / `256u`, cutting `.bss` by 81% to `106.30 MiB`. Set `kernel.flexibleMemorySize` to `1073741824` (1 GiB) in `ps5/sce_sys/param.json`.
 
 ### 2.2 Vulkan RADV Backend Wiring (`PSX_HAVE_VULKAN=1`)
 - **Symptom:** Build silently fell back to an inert OpenGL stub (`gpu_gl_stub.c`), producing a black screen.
-- **Root Cause:** Automatic Ninja CMake reconfigures ran without `VULKAN_SDK` in the environment, causing `runtime.cmake` to drop `-DPSX_HAVE_VULKAN=1` and compile `gpu_vk_renderer.c` as a no-op stub.
-- **Fix:** Pinned `set(ENV{VULKAN_SDK} "${PS5_VULKAN_DIR}/.deps/native/radv-release")` and `Vulkan_INCLUDE_DIR` directly inside `ps5/cmake/ps5-cb2.cmake`. Verified `vk_renderer_init_context`, `create_swapchain`, `VK_BACKEND`, and all 9 embedded SPIR-V shaders link cleanly into `eboot.bin`.
+- **Root Cause:** Automatic Ninja CMake reconfigures ran without `VULKAN_SDK` in the environment, causing `runtime.cmake` to drop `-DPSX_HAVE_VULKAN=1`.
+- **Fix:** Pinned `set(ENV{VULKAN_SDK} "${PS5_VULKAN_DIR}/.deps/native/radv-release")` and `Vulkan_INCLUDE_DIR` directly inside `ps5/cmake/ps5-cb2.cmake`. Verified all 9 embedded SPIR-V shaders compile via `embed_spirv.py` + `glslc` and link cleanly into `eboot.bin`.
 
 ### 2.3 POSIX Null Imports & `/app0` Path Anchoring (`SIGSEGV`)
 - **Symptom:** Immediate crash inside `std::filesystem::__current_path()` during `PSXRecompV4::regional::load("")`.
-- **Root Cause:** On PS5, `argv[0]` is empty and `getcwd`/`chdir` resolved as un-shimmed undefined symbols (`U` -> null import). Calling `fs::absolute("")` jumped to `0x0`.
-- **Fix:**
-  - Added `ps5dl_getcwd` (returning `"/app0"`) and `ps5dl_chdir` to `ps5/src/shims.c` and wired `--defsym` remapping in `ps5/tools/link-title.sh`.
-  - Patched `exe_dir_from_argv()` in `psxrecomp/runtime/src/main.cpp` to return `fs::path("/app0")` on PS5.
-  - Short-circuited `PSXRecompV4::regional::startup()` to `return -1;` in `psxrecomp/runtime/include/regional_launch.h`.
+- **Root Cause:** On PS5, `argv[0]` is empty and `getcwd`/`chdir` resolved as un-shimmed undefined symbols.
+- **Fix:** Added `ps5dl_getcwd` (`"/app0"`) and `ps5dl_chdir` in `ps5/src/shims.c`, anchored `exe_dir_from_argv()` to `/app0` in `main.cpp`, and short-circuited `PSXRecompV4::regional::startup()` to `return -1;`.
 
 ### 2.4 Sandbox Environment & Remaining POSIX/Socket Shims (`SIGABRT`)
-- **Symptom:** Uncaught `std::filesystem` exception in `mod_runtime.cpp:188` (`media_cache_root()`) calling `temp_directory_path()`.
-- **Root Cause:** `/tmp`, `HOME`, and `XDG_*` do not exist in a PS5 title sandbox, and 7 POSIX/socket symbols (`execv`, `getrusage`, `setitimer`, `accept`, `bind`, `listen`, `setsockopt`) were still un-shimmed.
-- **Fix:**
-  - In `ps5/src/startup.c`, created `/app0/userdata/{tmp,cache,config,data,screenshots}` and exported `HOME`, `TMPDIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and `PSX_NO_LAUNCHER=1`.
-  - Added all 7 missing shims to `ps5/src/shims.c` and `ps5/tools/link-title.sh` (28 shimmed symbols total), verified by `link-title.sh`'s zero-null-import gate.
+- **Symptom:** Uncaught `std::filesystem` exception in `mod_runtime.cpp:188` calling `temp_directory_path()`.
+- **Root Cause:** `/tmp`, `HOME`, and `XDG_*` do not exist in a PS5 title sandbox, and 7 POSIX/socket symbols (`execv`, `getrusage`, `setitimer`, `accept`, `bind`, `listen`, `setsockopt`) were un-shimmed.
+- **Fix:** Created `/app0/userdata/{tmp,cache,config,data,screenshots}` and exported sandbox env vars in `ps5/src/startup.c`; added all 28 POSIX shims in `ps5/src/shims.c` and `ps5/tools/link-title.sh`.
 
 ### 2.5 Async-Signal-Safe Diagnostics & Crash Logger
-- **Symptom:** `boot.log` remained empty on early crashes because `dup2()` conflicted with `libSceLibcInternal`.
-- **Root Cause:** Redirecting file descriptors clashed with PS5 libc stream buffering and klog capture.
-- **Fix:** Replaced `dup2()` in `ps5/src/startup.c` with direct unbuffered `open()`/`write()`/`close()` helpers (`ps5_diag_note`) and a signal handler (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGABRT`, `SIGFPE`) logging fault address and frame-pointer backtrace to `/app0/userdata/boot.log`, hooked right after `psx_crash_trace_install_handlers()` in `main.cpp`.
+- **Fix:** Replaced `dup2()` in `ps5/src/startup.c` with direct unbuffered `open()`/`write()`/`close()` helpers (`ps5_diag_note`) and a signal handler (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGABRT`, `SIGFPE`) writing fault address and frame-pointer backtrace to `/app0/userdata/boot.log`.
 
 ### 2.6 DualSense Controller Activation
-- **Symptom:** Game booted through logos, intro FMV, and title screen with working audio, but ignored all DualSense presses.
-- **Root Cause:** `SDL_JOYSTICK_PS5=1` and `libScePad` were linked and active, but `open_player()` in `main.cpp` skips opening any SDL gamepad unless `g_players[s].kind == 2`. Desktop defaults Player 1 to keyboard (`kind == 1`) when no `settings.toml` exists.
-- **Fix:** Forced `g_players[0..1].kind = 2` with empty GUID auto-select under `#if defined(PS5)` right before `refresh_player_devices()` in `main.cpp`, paired with `ps5/config/input.ini`.
+- **Fix:** Forced `g_players[0..1].kind = 2` with empty GUID auto-select under `#if defined(PS5)` before `refresh_player_devices()` in `main.cpp`, paired with `ps5/config/input.ini`.
+
+### 2.7 v0.2.0 4K RADV Visual Overhaul, 6x/8x Scaling & Safe PGXP
+- **Changes:** Added GPU xBR + anisotropic filtering in `geo_tex.frag`, 4K FXAA + FidelityFX CAS + bloom in `present.frag`, RDNA 2 conservative rasterization and 4K swapchain enhancements in `gpu_vk_renderer.c`, and PS5 `!ws_offered` bypass + `PS5_DEFAULT_6X_SCALE` (`6x`/`8x`) + `ws_gte_game_mode_cfg = 1` defaults across `main.cpp` and `gpu.c`.
+- **Packaging:** Extracted the full 5-file upstream delta into `ps5/patches/v0.2.0-4k-radv-overhaul.patch` (applied idempotently by `apply-ps5-patches.py` section `#11` with verified 0-diff parity on a fresh upstream archive) and updated `ps5/config/game.toml` to the 4K showcase preset (`6x`, `16:9`, `xbr`, PGXP geometry/perspective on, depth buffer off, `8x` disc speed, fast boot).
+
+### 2.8 v0.2.0 Edge-to-Edge 16:9 Frustum Clipper Fix (`CB2_WS_FRUSTUM_FIX`)
+- **Symptom:** In 16:9 widescreen, 3D geometry clipped cleanly along vertical lines at `12.5%` and `87.5%` of screen width.
+- **Root Cause:** `SCUS_943.58` initializes the game's 3D frustum clipper width in `func_80020E1C` for a hardcoded 4:3 width (`320`), writing `slope_x` and `inv_slope_x` to `gp+88` / `gp+92` (`0x800502CC` / `0x800502D0`) used across all nine 3D overlays.
+- **Fix:** Added `cb2_ws_frustum_widen_a1()` and `cb2_ws_frustum_apply_ram()` to `gpu.c` (hooked in `gpu_ws_configure()` for live aspect toggles) and injected the `func_80020E1C` call into `SCUS_943.58_full_04.c` via `apply-ps5-patches.py` section `#10` and `package-builder-kit.sh` post-codegen step `[2.5/4]`.
+
+### 2.9 Clean-Room Builder Kit Release Gate (`RELEASE_GATE_V020`)
+- **Fix:** Added pipe-free `grep -aFq` verification checks to `ps5/tools/package-builder-kit.sh` that abort packaging if staged `game.toml` lacks `aspect_ratio = "16:9"` / `internal_resolution = "6x"` or if staged `gpu.c.o`, `main.cpp.o`, or `gpu_vk_renderer.c.o` are missing the v0.2.0 hooks.
 
 ---
 
-## 3. Verified v0.1.0 Save State Block
+## 3. Verified v0.2.0 Save State Block
 
 ```text
-=== PS5_COOLBOARDERS2 MASTER SAVE STATE (v0.1.0) ===
-DATE:           2026-12-26
+=== PS5_COOLBOARDERS2 MASTER SAVE STATE (v0.2.0) ===
+DATE:           2026-12-27
+TAG / COMMIT:   v0.2.0 (21d26e46532ed402a3dfa80fa0056f5df8b50a11)
 TITLE:          Cool Boarders 2 (USA) - SCUS-94358
 PS5 TITLE ID:   PPSA99396
 CONTENT ID:     UP9000-PPSA99396_00-COOLBOARDERS2PS5
 UPSTREAM PINS:
-  - CorrieDivitt/Cool-Boarders-2-recomp : 8bf4ac4
-  - mstan/psxrecomp                     : b263b85
+- CorrieDivitt/Cool-Boarders-2-recomp : 8bf4ac4
+- mstan/psxrecomp                     : b263b85
 TARGET:         PlayStation 5 (Zen 2 -march=znver2, RADV Vulkan, FW 13.42 tested)
-STATUS:         PLAYABLE DIRECT PS1 PORT (v0.1.0 baseline)
-  - Verified full race completion on PS5 console
-  - Audio (21 CD-DA tracks + SPU) working
-  - FMVs working
-  - DualSense controls working (Player 1 & 2 auto-bound)
-  - Stock faithful PS1 visuals (1x internal scale, 4:3, Vulkan present)
-LOCAL VERIFIED BUILD METRICS (NOT DISTRIBUTED):
-  - eboot.bin size : 38,206,282 bytes
-  - eboot.bin sha256 : df03341e31df39b86f18363487de867acd65f8e9df799126d1b95eec5eac500e
-  - Static .bss    : 106.30 MiB (down from 567.50 MiB)
-  - Runtime .o     : 183 objects (0 dependencies on generated/)
-  - Generated .o   : 18 objects (SCUS_943.58_full_00..16.c + SCUS_943.58_dispatch.c)
-PORT FILES (ALL COMMITTED):
-  - ps5/cmake/ps5-cb2.cmake
-  - ps5/config/{game.toml,input.ini}
-  - ps5/patches/sdl.patch
-  - ps5/sce_sys/{icon0.png,param.json}
-  - ps5/sdl/SDL_ps5{audio,joystick,video}.c
-  - ps5/src/{gpu_gl_stub.c,platform.c,platform.h,psx_fiber_ps5.c,shims.c,startup.c}
-  - ps5/stubs/libSceMouse_stub.c
-  - ps5/tools/{apply-ps5-patches.py,build.sh,cc-init-array.sh,link-title.sh,package-builder-kit.sh,png-to-title-dds.py,setup-sdl.sh}
-WIP NEXT MILESTONE (SAVED LOCALLY OUTSIDE GIT IN .wip-v0.2.0-4k/):
-  - v0.2.0 PS5 4K RADV Visual Overhaul (6x/8x Vulkan scale, 16:9 native-wide,
-    safe PGXP, GPU xBR + anisotropic filtering in geo_tex.frag, RDNA 2 conservative
-    rasterization seam fix, 4K FXAA + FidelityFX CAS + bloom in present.frag,
-    Touchpad+L3 in-game menu unlock, 8x CD speed).
+STATUS:         RELEASED - 4K RADV OVERHAUL & EDGE-TO-EDGE 16:9 WIDESCREEN (v0.2.0)
+- Verified on PS5 from clean-room Builder Kit build:
+  [video] scale=6x ir=-106 aspect=16:9 texfilter=3 geom=1 persp=1
+  [vk] swapchain=3840x2160 scale=6x texfilter=3 conservative_rast=1
+- FMV/2D auto-pillarboxed (force43=1, 480..3360); 3D gameplay edge-to-edge (0..3840)
+- Zero vertical 12.5%/87.5% clipping bars across gameplay modes (CB2_WS_FRUSTUM_FIX)
+- Fresh-clone apply-ps5-patches.py verification: 0 differences across CMakeLists.txt & psxrecomp/runtime/
+VERIFIED ARTIFACTS:
+- Builder Kit ZIP  : PS5_CoolBoarders2-BuilderKit-Linux-v0.2.0.zip (96,091,466 bytes)
+- Builder Kit SHA  : fa25bf306a495089c4784ffbdea98ca2c56ccdaf501a419138f000add6efc0fe
+- Clean-Room Audit : 0 disc images, 0 generated C files, 0 compiled eboot binaries
+- Local eboot.bin  : 38,277,962 bytes (NOT distributed)
+- Local eboot SHA  : 627890f2505cd75180239c793e7badbfbc7fca85c10b286daa14dc8ca3f4f8dd
+- Static .bss      : 106.30 MiB (down from 567.50 MiB)
 === END SAVE STATE ===
 ```

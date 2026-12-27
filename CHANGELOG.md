@@ -2,6 +2,25 @@
 
 All notable changes to **PS5_CoolBoarders2** (`PPSA99396`) are documented in this file.
 
+## [0.2.0] - 2026-12-27
+
+Native 4K RADV visual overhaul and edge-to-edge 16:9 widescreen release for **Cool Boarders 2 (USA, SCUS-94358)**.
+
+### Added
+- **4K RADV Visual Overhaul (`ps5/patches/v0.2.0-4k-radv-overhaul.patch`):** Native `3840x2160` Vulkan swapchain with `6x` internal resolution scaling by default (`6x`/`8x` overrides in `main.cpp`), GPU xBR + anisotropic texture filtering (`geo_tex.frag`), RDNA 2 conservative rasterization (`gpu_vk_renderer.c`), 4K FXAA + FidelityFX CAS sharpening + bloom (`present.frag`), and FMV chroma smoothing.
+- **Updated Showcase Config (`ps5/config/game.toml`):** Enabled `internal_resolution = "6x"`, `aspect_ratio = "16:9"`, `texture_filtering = "xbr"`, `antialiasing = true`, `fmv_chroma_smoothing = true`, `geometry_correction = true`, `perspective_texturing = true`, `pgxp_cpu_mode = true` (with `pgxp_depth_buffer = false` and `pgxp_seam = "off"`), `disc_speed = "8x"`, and `fast_boot = true`.
+- **Self-Contained Patch Pipeline (`ps5/tools/apply-ps5-patches.py`):** Added section `#10` (`CB2_WS_FRUSTUM_FIX`) and section `#11` (`v0.2.0-4k-radv-overhaul.patch`), verified with 0-diff parity against a clean upstream checkout.
+- **Clean-Room Builder Kit Parity & Release Gate (`ps5/tools/package-builder-kit.sh`):** Added post-codegen frustum patching (`[2.5/4]`) for freshly generated `SCUS_943.58_full_*.c` shards plus `RELEASE_GATE_V020` checks verifying `16:9`/`6x` `game.toml` and patched runtime objects before packaging.
+
+### Fixed
+- **16:9 Vertical Clipping Bars (`CB2_WS_FRUSTUM_FIX`):** Widened Cool Boarders 2's 3D frustum clipper initializer (`SCUS_943.58` `func_80020E1C` -> `0x800502CC` / `0x800502D0`) and synced live aspect toggles inside `gpu_ws_configure()` in `gpu.c`, eliminating the vertical void strips at `12.5%` and `87.5%` screen width across all nine 3D gameplay modes while preserving 4:3 pillarboxing for FMV and 2D screens.
+- **PS5 Widescreen & Scale Gating (`main.cpp`):** Bypassed the desktop `!ws_offered` 4:3 clamp on PS5 and enabled `6x`/`8x` internal resolution decoding.
+
+### Verified On Hardware
+- Tested on PlayStation 5 (Firmware 13.42, Y2JB + `kstuff` + ShadowMountPlus + PS5Upload) from a fresh clean-room `v0.2.0` Builder Kit install: confirmed `3840x2160` swapchain, `scale=6x`, `aspect=16:9`, `texfilter=3`, `geom=1`, `persp=1`, automatic 4:3 FMV pillarboxing, and edge-to-edge 16:9 3D gameplay with zero side clipping.
+
+---
+
 ## [0.1.0] - 2026-12-26
 
 Initial playable PlayStation 5 static recompilation release of **Cool Boarders 2 (USA, SCUS-94358)** matching direct PS1 visuals and behavior.
