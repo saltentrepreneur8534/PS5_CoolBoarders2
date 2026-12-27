@@ -1,0 +1,1076 @@
+--- a/runtime/shaders/geo_tex.frag
++++ b/runtime/shaders/geo_tex.frag
+@@ -1,9 +1,6 @@
+ #version 450
+-/* Textured fragment: sample raw 1555 VRAM (integer), CLUT-decode per depth,
+- * texture window, optional bilinear, texel-0 cutout discard, STP-split discard,
+- * PS1 *2-around-0x80 colour modulation. Output alpha = bit15 of the written
+- * pixel. Ported verbatim from the GL backend's TEX_FS (usampler2D u_vram = the
+- * native R16_UINT raw VRAM mirror). */
++/* Textured fragment: raw 1555 VRAM CLUT decode, texture window, cutout/STP,
++ * PS1 *2-around-0x80 modulation, plus PS5 RADV xBR + anisotropic LOD filtering. */
+ layout(location = 0) noperspective in vec2  v_uv;
+ layout(location = 1) noperspective in vec4  v_col;
+ layout(location = 2) flat in ivec2 v_tpage;   /* texture page base, VRAM px */
+@@ -22,7 +19,7 @@
+     float u_xhalf;
+     int   u_semipass;   /* 0=all texels, 1=STP=0 only, 2=STP=1 only */
+     int   u_maskset;    /* GP0(E6h) set-mask: OR bit15 into output */
+-    int   u_filter;     /* 1 = bilinear */
++    int   u_filter;     /* 0=nearest, 1=bilinear, 2=stable, 3=xbr+aniso */
+     ivec4 u_twin;       /* texture window: mask_x, mask_y, off_x, off_y */
+ } pc;
+ 
+@@ -31,6 +28,7 @@
+ int vram_at(int x, int y) {
+     return int(texelFetch(u_vram, ivec2(x & 1023, y & 511), 0).r);
+ }
++
+ int fetch_texel(int u, int v) {
+     u &= 255; v &= 255;
+     if ((pc.u_twin.x | pc.u_twin.y) != 0) {
+@@ -49,37 +47,123 @@
+     }
+     return vram_at(v_tpage.x + u, v_tpage.y + v);
+ }
++
++/* Safe neighbor fetch: clamps before 8-bit wrap so negative offsets stay on edge. */
++int stable_texel(ivec2 p) {
++    if ((pc.u_twin.x | pc.u_twin.y) == 0) {
++        p.x = clamp(p.x, v_limits.x, v_limits.z);
++        p.y = clamp(p.y, v_limits.y, v_limits.w);
++    }
++    return fetch_texel(p.x, p.y);
++}
++
+ vec3 col5(int raw) {
+     return vec3(float(raw & 31), float((raw >> 5) & 31), float((raw >> 10) & 31)) / 31.0;
+ }
++
++float xbr_d(int a, int b) {
++    vec3 dv = col5(a) - col5(b);
++    float yy = dot(dv, vec3(0.299, 0.587, 0.114));
++    float u  = dot(dv, vec3(-0.169, -0.331, 0.5));
++    float v  = dot(dv, vec3(0.5, -0.419, -0.081));
++    return 48.0 * abs(yy) + 7.0 * abs(u) + 6.0 * abs(v) + (((a == 0) != (b == 0)) ? 64.0 : 0.0);
++}
++
++int xbr_at(ivec2 e, ivec2 s, int x, int y) {
++    return stable_texel(e + ivec2(x * s.x, y * s.y));
++}
++
++/* Hyllian-style edge-directed CLUT xBR magnification. */
++vec3 xbr_sample(vec2 uv, int e_raw, vec2 fw) {
++    ivec2 e = ivec2(floor(uv));
++    vec2 f = fract(uv);
++    ivec2 s = ivec2(f.x < 0.5 ? -1 : 1, f.y < 0.5 ? -1 : 1);
++    vec2 l = vec2(s.x > 0 ? f.x : 1.0 - f.x, s.y > 0 ? f.y : 1.0 - f.y);
++    int E = e_raw;
++    int F = xbr_at(e, s, 1, 0), H = xbr_at(e, s, 0, 1);
++    if (E == F || E == H) return col5(E);
++    int I  = xbr_at(e, s, 1, 1);
++    int B  = xbr_at(e, s, 0, -1), C  = xbr_at(e, s, 1, -1);
++    int D  = xbr_at(e, s, -1, 0), G  = xbr_at(e, s, -1, 1);
++    int F4 = xbr_at(e, s, 2, 0),  I4 = xbr_at(e, s, 2, 1);
++    int H5 = xbr_at(e, s, 0, 2),  I5 = xbr_at(e, s, 1, 2);
++    float we = xbr_d(E, C) + xbr_d(E, G) + xbr_d(I, H5) + xbr_d(I, F4) + 4.0 * xbr_d(H, F);
++    float wi = xbr_d(H, D) + xbr_d(H, I5) + xbr_d(F, I4) + xbr_d(F, B)  + 4.0 * xbr_d(E, I);
++    if (!(we < wi)) return col5(E);
++    int px = xbr_d(E, F) <= xbr_d(E, H) ? F : H;
++    if (px == 0) return col5(E);
++    float w = max(fw.x + fw.y, 1e-3);
++    float a = clamp((l.x + l.y - 1.5) / w + 0.5, 0.0, 1.0);
++    return mix(col5(E), col5(px), a);
++}
++
++/* Anisotropic minification for distant slopes/trees (eliminates shimmer). */
++vec3 aniso_lod_sample(vec2 uv, vec2 dx, vec2 dy, int stp, vec3 base) {
++    float lx = length(dx), ly = length(dy);
++    float major = max(lx, ly), minor = max(min(lx, ly), 1.0);
++    if (major <= 1.0) return base;
++    vec2 ax = (lx >= ly) ? dx : dy;
++    int n = clamp(int(ceil(major / minor)), 1, 8);
++    float box = min(max(minor, major / float(n)), 4.0);
++    int k = clamp(int(ceil(box)), 1, 4);
++    while (k > 1 && n * k * k > 32) k--;
++    vec2 bx = (lx < 1e-6) ? vec2(box, 0.0) : (dx / lx) * box;
++    vec2 by = (ly < 1e-6) ? vec2(0.0, box) : (dy / ly) * box;
++    vec4 sum = vec4(0.0);
++    for (int t = 0; t < n; ++t) {
++        vec2 c = uv + ax * ((float(t) + 0.5) / float(n) - 0.5);
++        for (int j = 0; j < k; ++j) {
++            for (int i = 0; i < k; ++i) {
++                vec2 o = bx * ((float(i) + 0.5) / float(k) - 0.5)
++                       + by * ((float(j) + 0.5) / float(k) - 0.5);
++                int raw = stable_texel(ivec2(floor(c + o)));
++                if (raw != 0 && ((raw >> 15) & 1) == stp)
++                    sum += vec4(col5(raw), 1.0);
++            }
++        }
++    }
++    return sum.a > 0.0 ? sum.rgb / sum.a : base;
++}
++
+ void main() {
+     int stp; vec3 rgb;
+-    /* v_persp is 0 for every prim unless [video] perspective_texturing is on
+-     * AND this prim's packet carried full GTE projection provenance, so the
+-     * default is the PS1's affine (noperspective) mapping. */
+     vec2 uv = (v_persp != 0) ? v_uv_p : v_uv;
++    /* Compute screen-space derivatives before any dynamic branch or discard. */
++    vec2 dx = dFdx(uv);
++    vec2 dy = dFdy(uv);
++    vec2 fw = abs(dx) + abs(dy);
++
+     if (pc.u_filter == 0) {
+         int raw = fetch_texel(int(floor(uv.x)), int(floor(uv.y)));
+         if (raw == 0) discard;
+         rgb = col5(raw);
+         stp = (raw >> 15) & 1;
++    } else if (pc.u_filter == 3) {
++        int raw = stable_texel(ivec2(floor(uv)));
++        if (raw == 0) discard;
++        stp = (raw >> 15) & 1;
++        if (max(fw.x, fw.y) < 0.5) {
++            rgb = xbr_sample(uv, raw, fw);
++        } else {
++            rgb = aniso_lod_sample(uv, dx, dy, stp, col5(raw));
++        }
++    } else if (pc.u_filter == 2) {
++        int raw = stable_texel(ivec2(floor(uv)));
++        if (raw == 0) discard;
++        stp = (raw >> 15) & 1;
++        rgb = aniso_lod_sample(uv, dx, dy, stp, col5(raw));
+     } else {
+-        /* Bilinear, Beetle-PSX formulation: the NEAREST texel is the base
+-         * (cutout + STP authority), the neighbours lie toward the sub-texel
+-         * offset and clamp to v_limits. Transparent neighbours are ignored and
+-         * the colour is renormalised, but a transparent base stays cut out.
+-         * v_uv is aligned for PS1 top-left point sampling; recenter the
+-         * bilinear footprint so 1x rect tiles sample their own texels. */
++        /* Bilinear, Beetle-PSX formulation */
+         uv += vec2(pc.u_shift);
+         int iu = int(floor(uv.x)), iv = int(floor(uv.y));
+         float fx = uv.x - float(iu) - 0.5, fy = uv.y - float(iv) - 0.5;
+         int sx = fx < 0.0 ? -1 : 1, sy = fy < 0.0 ? -1 : 1;
+         fx = abs(fx); fy = abs(fy);
+-        int c00 = fetch_texel(iu, iv);
++        int c00 = stable_texel(ivec2(iu, iv));
+         if (c00 == 0) discard;
+-        int c10 = fetch_texel(iu + sx, iv);
+-        int c01 = fetch_texel(iu, iv + sy);
+-        int c11 = fetch_texel(iu + sx, iv + sy);
++        int c10 = stable_texel(ivec2(iu + sx, iv));
++        int c01 = stable_texel(ivec2(iu, iv + sy));
++        int c11 = stable_texel(ivec2(iu + sx, iv + sy));
+         float w00 = (c00 == 0 ? 0.0 : 1.0) * (1.0 - fx) * (1.0 - fy);
+         float w10 = (c10 == 0 ? 0.0 : 1.0) * fx * (1.0 - fy);
+         float w01 = (c01 == 0 ? 0.0 : 1.0) * (1.0 - fx) * fy;
+@@ -90,6 +174,7 @@
+                     + float((c01 >> 15) & 1) * w01 + float((c11 >> 15) & 1) * w11) / opac;
+         stp = stpf >= 0.5 ? 1 : 0;
+     }
++
+     if (pc.u_semipass == 1 && stp == 1) discard;
+     if (pc.u_semipass == 2 && stp == 0) discard;
+     if (v_raw == 0) rgb = clamp(rgb * v_col.rgb * 2.0, 0.0, 1.0);
+--- a/runtime/shaders/present.frag
++++ b/runtime/shaders/present.frag
+@@ -1,14 +1,98 @@
+ #version 450
+-/* Swapchain present: sample the displayed VRAM rect and write it OPAQUE.
+- * VRAM alpha carries the PSX mask/STP bit (0 on most pixels); copying it into
+- * the swapchain with a transfer blit let AMD's compositor treat the window as
+- * partly transparent (desktop showing through as black/white blocks). */
++/* PS5 RADV 4K Present Pass:
++ *   1. FXAA edge smoothing (removes aliasing & softens hairline snow cracks)
++ *   2. AMD FidelityFX CAS contrast-adaptive sharpening (crisp 4K detail)
++ *   3. Subtle alpine highlight bloom + vibrance for modern 4K displays */
+ layout(location = 0) in vec2 v_uv;
+ layout(location = 0) out vec4 o_col;
+ layout(set = 0, binding = 0) uniform sampler2D u_src;
+ layout(push_constant) uniform PC {
+     vec4 u_src_rect;    /* displayed region in normalized src coords: x0,y0,x1,y1 */
+ } pc;
++
++float luma(vec3 c) {
++    return dot(c, vec3(0.299, 0.587, 0.114));
++}
++
++vec3 tap(vec2 uv, vec2 lo, vec2 hi) {
++    return texture(u_src, clamp(uv, lo, hi)).rgb;
++}
++
+ void main() {
+-    o_col = vec4(texture(u_src, mix(pc.u_src_rect.xy, pc.u_src_rect.zw, v_uv)).rgb, 1.0);
++    vec2 uv = mix(pc.u_src_rect.xy, pc.u_src_rect.zw, v_uv);
++    vec2 px = 1.0 / vec2(textureSize(u_src, 0));
++    vec2 lo = min(pc.u_src_rect.xy, pc.u_src_rect.zw) + px * 0.5;
++    vec2 hi = max(pc.u_src_rect.xy, pc.u_src_rect.zw) - px * 0.5;
++
++    /* 3x3 neighborhood */
++    vec3 cM  = tap(uv, lo, hi);
++    vec3 cN  = tap(uv + vec2( 0.0, -px.y), lo, hi);
++    vec3 cS  = tap(uv + vec2( 0.0,  px.y), lo, hi);
++    vec3 cW  = tap(uv + vec2(-px.x,  0.0), lo, hi);
++    vec3 cE  = tap(uv + vec2( px.x,  0.0), lo, hi);
++    vec3 cNW = tap(uv + vec2(-px.x, -px.y), lo, hi);
++    vec3 cNE = tap(uv + vec2( px.x, -px.y), lo, hi);
++    vec3 cSW = tap(uv + vec2(-px.x,  px.y), lo, hi);
++    vec3 cSE = tap(uv + vec2( px.x,  px.y), lo, hi);
++
++    float lM  = luma(cM);
++    float lN  = luma(cN),  lS  = luma(cS),  lW  = luma(cW),  lE  = luma(cE);
++    float lNW = luma(cNW), lNE = luma(cNE), lSW = luma(cSW), lSE = luma(cSE);
++
++    float lMin = min(lM, min(min(lN, lS), min(lW, lE)));
++    float lMax = max(lM, max(max(lN, lS), max(lW, lE)));
++    float range = lMax - lMin;
++
++    /* Stage 1: FXAA */
++    vec3 col = cM;
++    float edge_blend = 0.0;
++    if (range >= max(0.0312, lMax * 0.0833)) {
++        vec2 dir;
++        dir.x = -((lNW + lNE) - (lSW + lSE));
++        dir.y =  ((lNW + lSW) - (lNE + lSE));
++        float dirReduce = max((lNW + lNE + lSW + lSE) * 0.03125, 1.0 / 128.0);
++        float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
++        dir = clamp(dir * rcpDirMin, vec2(-6.0), vec2(6.0)) * px;
++
++        vec3 rgbA = 0.5 * (
++            tap(uv + dir * (1.0 / 3.0 - 0.5), lo, hi) +
++            tap(uv + dir * (2.0 / 3.0 - 0.5), lo, hi));
++        vec3 rgbB = rgbA * 0.5 + 0.25 * (
++            tap(uv + dir * -0.5, lo, hi) +
++            tap(uv + dir *  0.5, lo, hi));
++        float lB = luma(rgbB);
++        col = (lB < lMin || lB > lMax) ? rgbA : rgbB;
++        edge_blend = clamp(range * 2.5, 0.0, 1.0);
++    }
++
++    /* Stage 2: AMD FidelityFX CAS sharpening (tempered on strong FXAA edges) */
++    vec3 mn = min(cM, min(min(cN, cS), min(cW, cE)));
++    vec3 mx = max(cM, max(max(cN, cS), max(cW, cE)));
++    vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
++    float peak = -1.0 / mix(8.0, 5.0, 0.55);
++    vec3 w = amp * peak;
++    vec3 cas = clamp((cM + (cN + cS + cW + cE) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
++    col = mix(cas, col, edge_blend * 0.65);
++
++    /* Stage 3: Subtle alpine snow bloom + clean vibrance */
++    vec2 bpx = px * 2.5;
++    vec3 bSum = vec3(0.0);
++    bSum += max(tap(uv + vec2(-bpx.x, -bpx.y), lo, hi) - 0.80, 0.0);
++    bSum += max(tap(uv + vec2( bpx.x, -bpx.y), lo, hi) - 0.80, 0.0);
++    bSum += max(tap(uv + vec2(-bpx.x,  bpx.y), lo, hi) - 0.80, 0.0);
++    bSum += max(tap(uv + vec2( bpx.x,  bpx.y), lo, hi) - 0.80, 0.0);
++    bSum += max(tap(uv + vec2( 0.0, -bpx.y * 1.5), lo, hi) - 0.80, 0.0);
++    bSum += max(tap(uv + vec2( 0.0,  bpx.y * 1.5), lo, hi) - 0.80, 0.0);
++    bSum += max(tap(uv + vec2(-bpx.x * 1.5, 0.0), lo, hi) - 0.80, 0.0);
++    bSum += max(tap(uv + vec2( bpx.x * 1.5, 0.0), lo, hi) - 0.80, 0.0);
++    col += (bSum * 0.125) * 0.22;
++
++    /* Mild vibrance (boosts muted colors, protects pure white snow) */
++    float mxC = max(col.r, max(col.g, col.b));
++    float mnC = min(col.r, min(col.g, col.b));
++    float sat = mxC - mnC;
++    float lum = luma(col);
++    col = mix(vec3(lum), col, 1.0 + 0.10 * (1.0 - sat));
++
++    o_col = vec4(clamp(col, 0.0, 1.0), 1.0);
+ }
+--- a/runtime/src/gpu.c
++++ b/runtime/src/gpu.c
+@@ -314,7 +314,11 @@
+  * every projection here; when a frame accumulates >= the threshold the frame
+  * is stamped as gameplay, with the same 2-frame hysteresis the tag path uses.
+  * Off unless the game opts in, so existing titles are untouched. */
++#if defined(PS5)
++static int ws_gte_game_mode_cfg = 1;
++#else
+ static int      ws_gte_game_mode_cfg = 0;
++#endif
+ static uint32_t ws_gte_frame = (uint32_t)-1;
+ static uint32_t ws_gte_count = 0;
+ static uint32_t ws_last_gte_stamp = (uint32_t)-1000;
+@@ -332,7 +336,11 @@
+  * intro-cutscene flicker). Only a genuine full-2D screen — no GTE projection for
+  * this many consecutive frames (save/options/memory-card) — reverts to 4:3. */
+ #define WS_GTE_GAME_MODE_HYSTERESIS 45u
++#if defined(PS5)
++void gpu_ws_set_gte_game_mode(int on) { (void)on; ws_gte_game_mode_cfg = 1; }
++#else
+ void gpu_ws_set_gte_game_mode(int on) { ws_gte_game_mode_cfg = on ? 1 : 0; }
++#endif
+ void gpu_pgxp_rederive_enable(void);
+ void gpu_ws_set_precise_nclip(int on) {
+     ws_precise_nclip_cfg = on ? 1 : 0;
+--- a/runtime/src/gpu_vk_renderer.c
++++ b/runtime/src/gpu_vk_renderer.c
+@@ -262,6 +262,11 @@
+ static uint32_t         s_frame_idx;
+ 
+ /* GPU-authoritative VRAM image + CPU mirror. */
++/* PS5_RADV_SHOWCASE_PATCHED */
++#if defined(PS5)
++extern void ps5_diag_note(const char *fmt, ...);
++#endif
++static int        s_has_conservative_rast = 0;
+ static int        s_scale = 1;
+ static VkImage    s_vram_img;
+ static VkDeviceMemory s_vram_mem;
+@@ -583,7 +588,15 @@
+ /* ---- helpers ----------------------------------------------------------- */
+ static void vk_log(const char *msg) { fprintf(stdout, "psxrecomp: vulkan: %s\n", msg); }
+ 
+-static int vk_die(const char *why) { fprintf(stdout, "psxrecomp: vulkan: %s\n", why); return 0; }
++/* PS5_VK_DIAG */
++#if defined(PS5)
++extern void ps5_diag_note(const char *fmt, ...);
++#endif
++static int vk_die(const char *why) {
++#if defined(PS5)
++    ps5_diag_note("[vk_die] %s", why ? why : "(null)");
++#endif
++     fprintf(stdout, "psxrecomp: vulkan: %s\n", why); return 0; }
+ 
+ static uint32_t find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags want) {
+     for (uint32_t i = 0; i < s_memprops.memoryTypeCount; i++) {
+@@ -845,10 +858,35 @@
+     float prio = 1.0f;
+     VkDeviceQueueCreateInfo q = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
+     q.queueFamilyIndex = s_qfam; q.queueCount = 1; q.pQueuePriorities = &prio;
+-    const char *dev_exts[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
++    const char *dev_exts[2] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, NULL };
++    uint32_t dev_ext_count = 1;
++    s_has_conservative_rast = 0;
++#ifdef VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME
++    {
++        PFN_vkEnumerateDeviceExtensionProperties enum_exts =
++            (PFN_vkEnumerateDeviceExtensionProperties)p_vkGetInstanceProcAddr(
++                s_instance, "vkEnumerateDeviceExtensionProperties");
++        uint32_t ec = 0;
++        if (enum_exts && enum_exts(s_phys, NULL, &ec, NULL) == VK_SUCCESS && ec > 0) {
++            VkExtensionProperties *ep = (VkExtensionProperties *)malloc(ec * sizeof(*ep));
++            if (ep) {
++                if (enum_exts(s_phys, NULL, &ec, ep) == VK_SUCCESS) {
++                    for (uint32_t ei = 0; ei < ec; ++ei) {
++                        if (strcmp(ep[ei].extensionName, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME) == 0) {
++                            dev_exts[dev_ext_count++] = VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME;
++                            s_has_conservative_rast = 1;
++                            break;
++                        }
++                    }
++                }
++                free(ep);
++            }
++        }
++    }
++#endif
+     VkDeviceCreateInfo ci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+     ci.queueCreateInfoCount = 1; ci.pQueueCreateInfos = &q;
+-    ci.enabledExtensionCount = 1; ci.ppEnabledExtensionNames = dev_exts;
++    ci.enabledExtensionCount = dev_ext_count; ci.ppEnabledExtensionNames = dev_exts;
+     if (p_vkCreateDevice(s_phys, &ci, NULL, &s_dev) != VK_SUCCESS)
+         return vk_die("vkCreateDevice failed");
+     if (!load_device_funcs()) return 0;
+@@ -1331,6 +1369,16 @@
+     VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+     rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE;
+     rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
++#ifdef VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME
++    VkPipelineRasterizationConservativeStateCreateInfoEXT cons_rs = {
++        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT
++    };
++    cons_rs.conservativeRasterizationMode = VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT;
++    cons_rs.extraPrimitiveOverestimationSize = 0.0f;
++    if (s_has_conservative_rast && topo == 0) {
++        rs.pNext = &cons_rs;
++    }
++#endif
+ 
+     VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+@@ -1504,6 +1552,11 @@
+ 
+     s_ctx_ok = 1;
+     vk_log("instance/device/swapchain/VRAM + raw mirror/pipelines ready");
++#if defined(PS5)
++    ps5_diag_note("[vk] swapchain=%ux%u scale=%dx texfilter=%d conservative_rast=%d",
++                  (unsigned)s_sc_extent.width, (unsigned)s_sc_extent.height,
++                  s_scale, s_texfilter, s_has_conservative_rast);
++#endif
+     return 1;
+ }
+ 
+@@ -1625,16 +1678,45 @@
+     s_osd_cap = 0;
+ }
+ 
++static int vk_osd_rect_scale(int w, int h) {
++    if (w <= 0 || h <= 0) return 1;
++    int s = (int)((s_sc_extent.height + 360u) / 720u); /* 2160p -> 3x, 1080p/1440p -> 2x */
++    if (s >= 3 && w <= 480 && h <= 300) s = 4;        /* compact menus/toasts -> 4x on 4K */
++    if (s < 1) s = 1;
++    if (s > 4) s = 4;
++    while (s > 1 && (w * s > (int)s_sc_extent.width || h * s > (int)s_sc_extent.height))
++        s--;
++    return s;
++}
++
+ static void vk_osd_copy_rect(VkCommandBuffer cb, VkImage sc,
+                              const uint32_t *px, int w, int h,
+-                             int x, int y, VkDeviceSize buf_off) {
+-    if (!px || w <= 0 || h <= 0) return;
+-    int dw = w, dh = h;
++                             int scale, int x, int y, VkDeviceSize buf_off) {
++    if (!px || w <= 0 || h <= 0 || scale < 1) return;
++    int sw = w * scale, sh = h * scale;
++    if (x < 0) x = 0;
++    if (y < 0) y = 0;
++    int dw = sw, dh = sh;
+     if (x + dw > (int)s_sc_extent.width) dw = (int)s_sc_extent.width - x;
+     if (y + dh > (int)s_sc_extent.height) dh = (int)s_sc_extent.height - y;
+     if (dw < 1 || dh < 1) return;
+-    memcpy((uint8_t *)s_osd_map + (size_t)buf_off, px,
+-           (size_t)w * (size_t)h * 4u);
++    uint32_t *dst = (uint32_t *)((uint8_t *)s_osd_map + (size_t)buf_off);
++    if (scale == 1) {
++        memcpy(dst, px, (size_t)w * (size_t)h * 4u);
++    } else {
++        for (int sy = 0; sy < h; ++sy) {
++            const uint32_t *src_row = px + (size_t)sy * (size_t)w;
++            uint32_t *out_row0 = dst + (size_t)(sy * scale) * (size_t)sw;
++            for (int sx = 0; sx < w; ++sx) {
++                uint32_t c = src_row[sx];
++                for (int kx = 0; kx < scale; ++kx)
++                    out_row0[sx * scale + kx] = c;
++            }
++            for (int ky = 1; ky < scale; ++ky) {
++                memcpy(out_row0 + (size_t)ky * (size_t)sw, out_row0, (size_t)sw * 4u);
++            }
++        }
++    }
+     VkBufferImageCopy bc = {0};
+     bc.bufferOffset = buf_off;
+     bc.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+@@ -1644,8 +1726,8 @@
+     bc.imageExtent.width = (uint32_t)dw;
+     bc.imageExtent.height = (uint32_t)dh;
+     bc.imageExtent.depth = 1;
+-    bc.bufferRowLength = (uint32_t)w;
+-    bc.bufferImageHeight = (uint32_t)h;
++    bc.bufferRowLength = (uint32_t)sw;
++    bc.bufferImageHeight = (uint32_t)sh;
+     p_vkCmdCopyBufferToImage(cb, s_osd_buf, sc,
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bc);
+ }
+@@ -1668,14 +1750,18 @@
+         host_osd_present_done();
+         return;
+     }
++    const int ts = have_text ? vk_osd_rect_scale(tw, th) : 1;
++    const int vs = have_vol ? vk_osd_rect_scale(vw, vh) : 1;
++    const int rws = have_rw ? vk_osd_rect_scale(rw, rh) : 1;
++    const int ssms = have_ssm ? vk_osd_rect_scale(sw, sh) : 1;
+     VkDeviceSize text_bytes =
+-        have_text ? (VkDeviceSize)tw * (VkDeviceSize)th * 4u : 0;
++        have_text ? (VkDeviceSize)(tw * ts) * (VkDeviceSize)(th * ts) * 4u : 0;
+     VkDeviceSize vol_bytes =
+-        have_vol ? (VkDeviceSize)vw * (VkDeviceSize)vh * 4u : 0;
++        have_vol ? (VkDeviceSize)(vw * vs) * (VkDeviceSize)(vh * vs) * 4u : 0;
+     VkDeviceSize rw_bytes =
+-        have_rw ? (VkDeviceSize)rw * (VkDeviceSize)rh * 4u : 0;
++        have_rw ? (VkDeviceSize)(rw * rws) * (VkDeviceSize)(rh * rws) * 4u : 0;
+     VkDeviceSize ssm_bytes =
+-        have_ssm ? (VkDeviceSize)sw * (VkDeviceSize)sh * 4u : 0;
++        have_ssm ? (VkDeviceSize)(sw * ssms) * (VkDeviceSize)(sh * ssms) * 4u : 0;
+     VkDeviceSize bytes = text_bytes + vol_bytes + rw_bytes + ssm_bytes;
+     if (bytes > s_osd_cap) {
+         p_vkQueueWaitIdle(s_queue);
+@@ -1686,39 +1772,42 @@
+         }
+         s_osd_cap = bytes;
+     }
+-    const int margin = 8;
++    const int margin = 8 * (ts > 1 ? ts : 1);
+     VkDeviceSize off = 0;
+     if (have_text) {
+-        vk_osd_copy_rect(cb, sc, text_px, tw, th, margin, margin, off);
++        vk_osd_copy_rect(cb, sc, text_px, tw, th, ts, margin, margin, off);
+         off += text_bytes;
+     }
+     if (have_vol) {
+-        int x = ((int)s_sc_extent.width > vw + margin)
+-                    ? ((int)s_sc_extent.width - vw - margin)
++        int svw = vw * vs, svh = vh * vs;
++        int x = ((int)s_sc_extent.width > svw + margin)
++                    ? ((int)s_sc_extent.width - svw - margin)
+                     : margin;
+-        int y = ((int)s_sc_extent.height > vh)
+-                    ? (((int)s_sc_extent.height - vh) / 2)
++        int y = ((int)s_sc_extent.height > svh)
++                    ? (((int)s_sc_extent.height - svh) / 2)
+                     : margin;
+-        vk_osd_copy_rect(cb, sc, vol_px, vw, vh, x, y, off);
++        vk_osd_copy_rect(cb, sc, vol_px, vw, vh, vs, x, y, off);
+         off += vol_bytes;
+     }
+     if (have_rw) {
++        int srw = rw * rws, srh = rh * rws;
+         float slide = psx_rewind_slide();
+-        int x = ((int)s_sc_extent.width > rw)
+-                    ? (((int)s_sc_extent.width - rw) / 2)
++        int x = ((int)s_sc_extent.width > srw)
++                    ? (((int)s_sc_extent.width - srw) / 2)
+                     : 0;
+-        int y = (int)s_sc_extent.height - (int)((float)rh * slide + 0.5f);
+-        vk_osd_copy_rect(cb, sc, rw_px, rw, rh, x, y, off);
++        int y = (int)s_sc_extent.height - (int)((float)srh * slide + 0.5f);
++        vk_osd_copy_rect(cb, sc, rw_px, rw, rh, rws, x, y, off);
+         off += rw_bytes;
+     }
+     if (have_ssm) {
+-        int x = ((int)s_sc_extent.width > sw)
+-                    ? (((int)s_sc_extent.width - sw) / 2)
++        int ssw = sw * ssms, ssh = sh * ssms;
++        int x = ((int)s_sc_extent.width > ssw)
++                    ? (((int)s_sc_extent.width - ssw) / 2)
+                     : 0;
+-        int y = ((int)s_sc_extent.height > sh)
+-                    ? (((int)s_sc_extent.height - sh) / 2)
++        int y = ((int)s_sc_extent.height > ssh)
++                    ? (((int)s_sc_extent.height - ssh) / 2)
+                     : 0;
+-        vk_osd_copy_rect(cb, sc, ssm_px, sw, sh, x, y, off);
++        vk_osd_copy_rect(cb, sc, ssm_px, sw, sh, ssms, x, y, off);
+     }
+     host_osd_present_done();
+ }
+@@ -1953,6 +2042,9 @@
+     if (!pp_init_device_objects() || !pp_init_swapchain_objects()) {
+         s_pp_failed = 1;
+         fprintf(stdout, "psxrecomp: vulkan: present pass unavailable, using blit\n");
++#if defined(PS5)
++        ps5_diag_note("[vk] pp_draw FAILED -> falling back to blit");
++#endif
+         return 0;
+     }
+     VkFramebuffer fb = pp_framebuffer(idx);
+@@ -2006,6 +2098,15 @@
+                         disp_x / (float)VRAM_W, disp_y / (float)VRAM_H,
+                         (disp_x + w) / (float)VRAM_W, (disp_y + h) / (float)VRAM_H);
+     vram_to(cb, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);   /* re-park */
++#if defined(PS5)
++    static int ps5_vk_log = 0;
++    if (ps5_vk_log < 3 && (ps5_vk_log == 0 || !force_4_3)) {
++        ps5_diag_note("[vk_present#%d] drawn=%d pp_fail=%d force43=%d asp=%d:%d dst=(%d,%d)-(%d,%d) scale=%dx filt=%d",
++                      ps5_vk_log, drawn, s_pp_failed, force_4_3, s_aspect_num, s_aspect_den,
++                      dst[0].x, dst[0].y, dst[1].x, dst[1].y, s_scale, s_texfilter);
++        ps5_vk_log++;
++    }
++#endif
+     if (drawn) {
+         finish_present(cb, sc, idx, fr);
+         perf_snapshot_present();
+@@ -2680,9 +2781,9 @@
+  * backend's init calls sw_renderer_init). When Vulkan is active the SW mirror
+  * is just the CPU readback target. */
+ static void vkb_init(uint16_t *vram) { s_vram = vram; s_cpu_dirty = 0; sw_renderer_init(vram); }
+-static void vkb_set_scale(int scale) { if (scale >= 1 && scale <= 4) s_scale = scale; }
++static void vkb_set_scale(int scale) { if (scale >= 1 && scale <= 8) s_scale = scale; }
+ static int  vkb_scale(void) { return s_scale; }
+-static void vkb_set_texture_filter(int b) { s_texfilter = b ? 1 : 0; }
++static void vkb_set_texture_filter(int b) { s_texfilter = (b >= 0 && b <= 3) ? b : 0; }
+ static int  vkb_texture_filter(void) { return s_texfilter; }
+ 
+ static void vkb_set_draw_area(int x1, int y1, int x2, int y2) {
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -3,6 +3,14 @@
+ extern "C" void ps5_diag_note(const char *fmt, ...);
+ extern "C" void ps5_diag_install_signals(void);
+ #endif
++/* PS5_BOOT_BREADCRUMBS */
++#if defined(PS5)
++extern "C" void ps5_diag_note(const char *fmt, ...);
++extern "C" void ps5_diag_install_signals(void);
++#define PS5_NOTE(...) ps5_diag_note(__VA_ARGS__)
++#else
++#define PS5_NOTE(...) ((void)0)
++#endif
+ #include "audio_sync.h"
+ #include "audio_catchup.h"
+ /* main.cpp — Phase 3 runtime entry point.
+@@ -709,8 +717,12 @@
+  * No window (headless, or before the window exists) means focus is not a
+  * concept here; do not suppress in that case. */
+ static bool host_hotkey_input_focused(void) {
++#if defined(PS5)
++    return true;
++#else
+     if (!sdl_window) return true;
+     return (SDL_GetWindowFlags(sdl_window) & SDL_WINDOW_INPUT_FOCUS) != 0;
++#endif
+ }
+ 
+ static double g_fast_forward_preference = 4.0;
+@@ -1332,7 +1344,7 @@
+ static int           g_video_texfilter = 0; /* 0=nearest, 1=bilinear */
+ static int           g_mod_texfilter = -1;
+ extern "C" void psx_mod_set_texture_filter(int mode) {
+-    if(mode < 0 || mode > 2) return;
++    if(mode < 0 || mode > 3) return;
+     g_mod_texfilter = mode;
+     gr_set_texture_filter(mode);
+ }
+@@ -2208,7 +2220,11 @@
+ /* Wide-aspect strategy: native-wide (render the wider FOV into a wider frame,
+  * present 1:1 — the GTE is NOT squashed) vs. the legacy squash hack. Default
+  * native-wide; toggle live via the ws_nw TCP command for A/B comparison. */
++#if defined(PS5)
++static int           g_ws_native_wide = 0;
++#else
+ static int           g_ws_native_wide = 1;
++#endif
+ /* Logical present width for the SDL_Renderer (software) path; 640*scale at
+  * 4:3, wider for wide aspects. Height is always 480*scale. Set at window
+  * creation alongside SDL_RenderSetLogicalSize. */
+@@ -2726,7 +2742,8 @@
+         Uint32 rflags = SDL_RENDERER_ACCELERATED |
+                         (present_effective_swap_interval() != 0
+                              ? SDL_RENDERER_PRESENTVSYNC : 0u);
+-        sdl_renderer = SDL_CreateRenderer(sdl_window, -1, rflags);
++        PS5_NOTE("[main] fallback SDL_CreateRenderer g_gl=%d g_vk=%d", g_gl_active, g_vk_active);
++    sdl_renderer = SDL_CreateRenderer(sdl_window, -1, rflags);
+         if (!sdl_renderer)
+             sdl_renderer = SDL_CreateRenderer(sdl_window, -1, SDL_RENDERER_ACCELERATED);
+         if (!sdl_renderer) {
+@@ -8702,7 +8719,13 @@
+ static void runtime_menu_poll_toggle(void) {
+     const int down = runtime_menu_chord_down();
+     if (down && !runtime_menu_chord_was && host_hotkey_input_focused() && !savestate_menu_open &&
+-        !psx_rewind_is_open()) psx_runtime_menu_open();
++        !psx_rewind_is_open()) {
++#if defined(PS5) && !defined(RECOMP_LAUNCHER)
++        savestate_menu_toggle(0);
++#else
++        psx_runtime_menu_open();
++#endif
++    }
+     runtime_menu_chord_was = down;
+ }
+ static void runtime_menu_host_loop(void) {
+@@ -10257,6 +10280,15 @@
+          * 24-bit (FMV) frames go through the CPU present (Phase 3). The Vulkan
+          * window has no SDL_Renderer, so we must never fall through below. */
+         if (g_vk_active && !local_viewport_crop) {
++#if defined(PS5)
++            static int ps5_pres_log = 0;
++            if (ps5_pres_log < 3 && (ps5_pres_log == 0 || (ps5_pres_log == 1 && fntrace_is_game_started()) || (ps5_pres_log == 2 && !fmv_frame))) {
++                PS5_NOTE("[present#%d] started=%d ws_eng=%d fmv=%d wide_p=%d nw_pin=%d nat43=%d w=%u h=%u scale=%d",
++                         ps5_pres_log, fntrace_is_game_started(), (int)g_ws_engaged, (int)fmv_frame,
++                         (int)wide_present, (int)nw_pin, gpu_ws_present_native_43(), present_w, h, gr_scale());
++                ps5_pres_log++;
++            }
++#endif
+             if (di.depth24) {
+                 /* 24-bit (FMV): packed RGB lives in the CPU mirror — do NOT
+                  * sync_cpu (FBO readback clobbers RGB888). Batch per-scanline
+@@ -17731,9 +17763,11 @@
+ }
+ 
+ int main(int argc, char** argv) {
++    PS5_NOTE("[main] entered argc=%d argv0=%s", argc, (argc > 0 && argv && argv[0]) ? argv[0] : "(null)");
+     g_main_argc = argc;
+     g_main_argv = argv;
+     const int regional_result = PSXRecompV4::regional::startup(argc, argv);
++    PS5_NOTE("[main] regional_result=%d", regional_result);
+     if (regional_result >= 0) return regional_result;
+     /* Force line-buffered output so messages appear even if killed. */
+     std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
+@@ -17797,6 +17831,7 @@
+ #if defined(PS5)
+     ps5_diag_install_signals();
+ #endif
++    PS5_NOTE("[main] crash handlers installed");
+ #if defined(RECOMP_LAUNCHER)
+     launcher_boot_timing_mark("host:crash_handlers");
+ #endif
+@@ -17992,7 +18027,7 @@
+             const auto own = PSXRecompV4::regional::self.parent_path() / "game.toml";
+             if (!std::filesystem::is_regular_file(own)) {
+                 std::fprintf(stderr, "Missing regional backend game.toml\n");
+-                return 1;
++                { PS5_NOTE("[main] return 1 (#1 line %d)", __LINE__); return 1; }
+             }
+             default_game_config_storage = own.string();
+             game_config_path = default_game_config_storage.c_str();
+@@ -18392,7 +18427,11 @@
+                 (int)gc.ws_gameplay_state_values.size());
+             /* Keep titles with known native-wide regressions on the original
+              * projection-squash + stretched-present widescreen path. */
++#if defined(PS5)
++            g_ws_native_wide = 0;
++#else
+             g_ws_native_wide = gc.ws_native_wide ? 1 : 0;
++#endif
+             /* [widescreen] nw_hud_corners — push HUD to the true wide corners. */
+             gpu_ws_set_nw_hud_corners(gc.ws_nw_hud_corners ? 1 : 0);
+             /* Targeted left-HUD packet range — avoids shifting 2D scenery. */
+@@ -18797,7 +18836,7 @@
+         } catch (const std::exception& ex) {
+             std::fprintf(stderr, "psxrecomp: failed to load --game %s: %s\n",
+                          game_config_path, ex.what());
+-            return 1;
++            { PS5_NOTE("[main] return 1 (#2 line %d)", __LINE__); return 1; }
+         }
+     }
+ #if defined(RECOMP_LAUNCHER)
+@@ -19069,6 +19108,7 @@
+     /* Widescreen/View mode is mod-owned on PSX. Clamp the generic display
+      * aspect to native 4:3 so neither a legacy game.toml offer/default nor a
+      * stale settings.toml value can engage it before trusted mod activation. */
++#if !defined(PS5)
+     if (!ws_offered && (g_video_aspect_num != 4 || g_video_aspect_den != 3)) {
+         std::fprintf(stdout, "psxrecomp: widescreen is mod-owned on PSX; "
+                      "clamping display aspect %d:%d -> 4:3\n",
+@@ -19076,6 +19116,7 @@
+         g_video_aspect_num = 4;
+         g_video_aspect_den = 3;
+     }
++#endif
+     if (!ws_ultrawide_offered && g_video_aspect_num * 9 == g_video_aspect_den * 21) {
+         std::fprintf(stdout, "psxrecomp: 21:9 is not offered for this title; clamping to %s\n",
+                      ws_offered ? "16:9" : "4:3");
+@@ -19114,7 +19155,7 @@
+             std::fprintf(stderr,
+                 "psxrecomp: cannot create --memcard-dir %s: %s\n",
+                 memcard_dir.string().c_str(), memcard_ec.message().c_str());
+-            return 1;
++            { PS5_NOTE("[main] return 1 (#3 line %d)", __LINE__); return 1; }
+         }
+         std::fprintf(stdout, "psxrecomp: CLI writable-state directory = %s\n",
+                      memcard_dir.string().c_str());
+@@ -20173,7 +20214,7 @@
+                         if (overlay_init_thread.joinable())
+                             overlay_init_thread.join();
+                         SDL_Quit();
+-                        return 1;
++                        { PS5_NOTE("[main] return 1 (#4 line %d)", __LINE__); return 1; }
+                     } else if (match_session_bios_path.empty()) {
+                         std::fprintf(stdout,
+                             "psxrecomp: netplay session BIOS = OpenBIOS "
+@@ -20216,7 +20257,7 @@
+                 psx_game_codegen_relaunch_or_exit(disc_for_relaunch);
+                 /* Does not return on success. */
+                 SDL_Quit();
+-                return 1;
++                { PS5_NOTE("[main] return 1 (#5 line %d)", __LINE__); return 1; }
+             }
+ #endif
+             if (lr == 0) {
+@@ -20374,7 +20415,7 @@
+             } catch (const std::exception& ex) {
+                 std::fprintf(stderr, "psxrecomp: overlay cache init failed: %s\n",
+                              ex.what());
+-                return 1;
++                { PS5_NOTE("[main] return 1 (#6 line %d)", __LINE__); return 1; }
+             }
+         }
+         timing.success();
+@@ -20385,7 +20426,7 @@
+             resolved_disc, disc_override_path, game_id, argv[0]);
+         if (game_config_path && resolved_disc.empty()) {
+             std::fprintf(stderr, "psxrecomp: no disc image selected; exiting.\n");
+-            return 1;
++            { PS5_NOTE("[main] return 1 (#7 line %d)", __LINE__); return 1; }
+         }
+     }
+ 
+@@ -20402,12 +20443,12 @@
+                                  ? "psxrecomp: cannot apply netplay mods: %s\n"
+                                  : "psxrecomp: cannot clear mods for netplay: %s\n",
+                              mod_error.c_str());
+-                return 1;
++                { PS5_NOTE("[main] return 1 (#8 line %d)", __LINE__); return 1; }
+             }
+         } else if (!PSXRecompV4::mod_runtime_commit(resolved_disc, &mod_error)) {
+             std::fprintf(stderr, "psxrecomp: cannot launch with selected mods: %s\n",
+                          mod_error.c_str());
+-            return 1;
++            { PS5_NOTE("[main] return 1 (#9 line %d)", __LINE__); return 1; }
+         }
+         timing.success();
+     }
+@@ -20525,7 +20566,7 @@
+     };
+     if (!start_mod_session(net_cfg.enabled)) {
+         SDL_Quit();
+-        return 1;
++        { PS5_NOTE("[main] return 1 (#10 line %d)", __LINE__); return 1; }
+     }
+ 
+     /* Re-apply the resolved language to the translation layer. text_xlate_init
+@@ -20552,7 +20593,7 @@
+         resolve_bios_for_runtime(bios_path, argv[0], bios_explicit);
+     if (resolved_bios.empty()) {
+         std::fprintf(stderr, "psxrecomp: no BIOS selected; exiting.\n");
+-        return 1;
++        { PS5_NOTE("[main] return 1 (#11 line %d)", __LINE__); return 1; }
+     }
+     /* memcard_dir was resolved to its default before the launcher (above). */
+ 
+@@ -20586,7 +20627,7 @@
+         std::string identity_error;
+         if (!PSXRecompV4::required_original_disc_matches(resolved_disc, &identity_error)) {
+             std::fprintf(stderr, "psxrecomp: %s\n", identity_error.c_str());
+-            return 1;
++            { PS5_NOTE("[main] return 1 (#12 line %d)", __LINE__); return 1; }
+         }
+     }
+     /* Rematch after lobby soft-return re-enters here with updated net_cfg. */
+@@ -20627,7 +20668,7 @@
+         std::fprintf(stderr, "psxrecomp: BIOS activate failed for %s%s\n",
+                      bios_path_str.c_str(),
+                      rematch_session ? " (rematch)" : "");
+-        return 1;
++        { PS5_NOTE("[main] return 1 (#13 line %d)", __LINE__); return 1; }
+     }
+     if (rematch_session) {
+         std::fprintf(stdout,
+@@ -20639,12 +20680,14 @@
+             (unsigned)psx_bios_image.shell_entry_phys);
+         std::fflush(stdout);
+     }
++    PS5_NOTE("[main] memory_init bios=%s renderer=%d", bios_path_str.c_str(), g_video_renderer);
+     memory_init(bios_path_str.c_str());
++    PS5_NOTE("[main] memory_init done");
+     if (g_headless_opengl) g_video_renderer = 1;
+     if (net_cfg.enabled && !psx_mod_netplay_renderer_allowed(g_video_renderer)) {
+         std::fprintf(stderr, "psxrecomp: this title's netplay profile requires OpenGL "
+                              "retained textures; select the OpenGL renderer\n");
+-        return 1;
++        { PS5_NOTE("[main] return 1 (#14 line %d)", __LINE__); return 1; }
+     }
+ #ifndef PSX_HAVE_VULKAN
+     /* Vulkan was not compiled in (PSX_ENABLE_VULKAN=OFF or no SDK found).
+@@ -21015,7 +21058,7 @@
+         detail += "\n\nIf this is a .cue, check that every FILE line it names "
+                   "exists next to it; selecting the .bin directly also works.";
+         launcher_warning("Disc Could Not Be Mounted", detail);
+-        return 1;
++        { PS5_NOTE("[main] return 1 (#15 line %d)", __LINE__); return 1; }
+     }
+     /* Register the roster so the mounted image can still be changed once the
+      * game runs (debug server `disc_select`). Take the current index from what
+@@ -21192,7 +21235,7 @@
+          * cannot use this invisible validation surface as a player window. */
+         if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+             std::fprintf(stderr, "psxrecomp: hidden OpenGL SDL init failed: %s\n", SDL_GetError());
+-            return 1;
++            { PS5_NOTE("[main] return 1 (#16 line %d)", __LINE__); return 1; }
+         }
+         configure_core_gl_context_attributes();
+         s_headless_gl_window = SDL_CreateWindow("psxrecomp hidden OpenGL validation",
+@@ -21201,7 +21244,7 @@
+         if (!s_headless_gl_window) {
+             std::fprintf(stderr, "psxrecomp: hidden OpenGL window failed: %s\n", SDL_GetError());
+             SDL_Quit();
+-            return 1;
++            { PS5_NOTE("[main] return 1 (#17 line %d)", __LINE__); return 1; }
+         }
+         gl_renderer_set_swap_interval(0);
+         (void)gl_renderer_set_post_aa(g_video_post_aa);
+@@ -21215,7 +21258,7 @@
+             SDL_DestroyWindow(s_headless_gl_window);
+             s_headless_gl_window = nullptr;
+             SDL_Quit();
+-            return 1;
++            { PS5_NOTE("[main] return 1 (#18 line %d)", __LINE__); return 1; }
+         }
+         if (!netplay_cpu_auth_gpu()) g_video_scale = gr_scale();
+         gl_renderer_set_interpolation(0, 0, 0, 59.94, 0);
+@@ -21268,7 +21311,7 @@
+ #endif
+         if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
+             std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+-            return 1;
++            { PS5_NOTE("[main] return 1 (#19 line %d)", __LINE__); return 1; }
+         }
+     }
+     load_input_config(argv[0]);
+@@ -21288,6 +21331,9 @@
+     controller_deadzone = g_players[0].deadzone;
+ /* PS5_DEFAULT_GAMEPAD_PATCHED */
+ #if defined(PS5)
++    PS5_NOTE("[pad] before override: p0.kind=%d p1.kind=%d num_joy=%d is_gc0=%d",
++             g_players[0].kind, (PSX_MAX_PLAYERS > 1 ? g_players[1].kind : -1),
++             SDL_NumJoysticks(), (SDL_NumJoysticks() > 0 ? (int)SDL_IsGameController(0) : -1));
+     for (int ps5_s = 0; ps5_s < PSX_MAX_PLAYERS; ++ps5_s) {
+         if (g_players[ps5_s].kind != 2) {
+             g_players[ps5_s].kind = 2;
+@@ -21296,6 +21342,10 @@
+     }
+ #endif
+     refresh_player_devices();  /* open SDL handles to match the player config */
++#if defined(PS5)
++    PS5_NOTE("[pad] after refresh: p0.handle=%p p0.inst=%d p0.guid=%s",
++             (void*)g_players[0].handle, (int)g_players[0].instance, g_players[0].guid);
++#endif
+ #ifndef PSX_SDL_NO_AUDIO
+     audio_trace_init();
+     if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
+@@ -21365,6 +21415,7 @@
+      * the image scales to fill the larger window with no further distortion. */
+     int game_w = g_video_win_w, game_h = 0;
+     clamp_window_aspect(&game_w, &game_h, g_video_aspect_num, g_video_aspect_den);
++    PS5_NOTE("[main] SDL_CreateWindow renderer=%d flags=0x%x %dx%d", g_video_renderer, (unsigned)win_flags, game_w, game_h);
+     sdl_window = SDL_CreateWindow(
+         window_title.c_str(),
+         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+@@ -21373,7 +21424,7 @@
+     );
+     if (!sdl_window) {
+         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+-        return 1;
++        { PS5_NOTE("[main] return 1 (#20 line %d)", __LINE__); return 1; }
+     }
+     psx_apply_window_icon(sdl_window, argv[0]);
+     s_window_fullscreen = {};
+@@ -21521,7 +21572,9 @@
+      * already initialized the software renderer on the shared VRAM array). */
+     if (g_video_renderer == 2) {
+         vk_renderer_set_present_mode(present_effective_swap_interval());
+-        g_vk_active = (vk_renderer_init_context(sdl_window) != 0);
++        PS5_NOTE("[main] calling vk_renderer_init_context");
++        g_vk_active = (([&](){ /* PS5_DEFAULT_6X_SCALE */ int ps5_ir = (g_video_internal_res == -104 && g_title_resolution.internal_resolution <= -101 && g_title_resolution.internal_resolution >= -108) ? g_title_resolution.internal_resolution : g_video_internal_res; int ps5_s = (ps5_ir <= -101 && ps5_ir >= -108) ? (-100 - ps5_ir) : ((ps5_ir >= 1 && ps5_ir <= 8) ? ps5_ir : 6); g_video_internal_res = -100 - ps5_s; gr_set_scale(ps5_s); PS5_NOTE("[video] scale=%dx ir=%d aspect=%d:%d texfilter=%d geom=%d persp=%d", gr_scale(), g_video_internal_res, g_video_aspect_num, g_video_aspect_den, gr_texture_filter(), gte_geometry_correction_enabled(), gpu_texture_correction_enabled()); return vk_renderer_init_context(sdl_window); })() != 0);
++        PS5_NOTE("[main] vk_renderer_init_context -> g_vk_active=%d", g_vk_active);
+         if (!g_vk_active) gr_set_backend(GR_BACKEND_SOFTWARE);
+         if (!netplay_cpu_auth_gpu())
+             g_video_scale = gr_scale();
+@@ -21572,7 +21625,7 @@
+         sdl_renderer = SDL_CreateRenderer(sdl_window, -1, SDL_RENDERER_ACCELERATED);
+     if (!sdl_renderer) {
+         std::fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
+-        return 1;
++        { PS5_NOTE("[main] return 1 (#21 line %d)", __LINE__); return 1; }
+     }
+ 
+     /* Present in a logical space of the configured aspect (640x480 at native
+@@ -21600,7 +21653,7 @@
+                 (size_t)640 * tex_scale * PSX_DISPLAY_PRESENT_MAX_HEIGHT *
+                 tex_scale)) {
+             std::fprintf(stderr, "failed to allocate %dx staging buffer\n", tex_scale);
+-            return 1;
++            { PS5_NOTE("[main] return 1 (#22 line %d)", __LINE__); return 1; }
+         }
+     }
+ 
+@@ -21610,7 +21663,7 @@
+             640 * tex_scale,
+             (int)PSX_DISPLAY_PRESENT_MAX_HEIGHT * tex_scale) != 0) {
+         std::fprintf(stderr, "SDL_CreateTexture failed: %s\n", SDL_GetError());
+-        return 1;
++        { PS5_NOTE("[main] return 1 (#23 line %d)", __LINE__); return 1; }
+     }
+   }
+     log_present_cadence();
+@@ -21620,7 +21673,7 @@
+         !psx_mod_texture_banks_supported()) {
+         std::fprintf(stderr, "psxrecomp: this title's netplay profile requires "
+                              "OpenGL retained texture banks; the backend is unavailable\n");
+-        return 1;
++        { PS5_NOTE("[main] return 1 (#24 line %d)", __LINE__); return 1; }
+     }
+     /* Register vblank presentation callback. */
+     gpu_set_vblank_callback(sdl_vblank_present);
+@@ -21661,13 +21714,13 @@
+                         nid.netplay_detail.empty()
+                             ? "TOC fingerprint missing or policy failed"
+                             : nid.netplay_detail.c_str());
+-                    return 1;
++                    { PS5_NOTE("[main] return 1 (#25 line %d)", __LINE__); return 1; }
+                 }
+             } else if (!g_session_netplay_disc_ok || g_session_disc_fp.empty()) {
+                 std::fprintf(stderr,
+                     "psxrecomp: netplay refused — no verified disc TOC "
+                     "fingerprint (mount the supported .cue dump)\n");
+-                return 1;
++                { PS5_NOTE("[main] return 1 (#26 line %d)", __LINE__); return 1; }
+             }
+         }
+         /* Transport role and gameplay slot are independent. An empty peer
+@@ -21679,7 +21732,7 @@
+                 "(bind='%s' peer='%s' session=%u)\n",
+                 net_cfg.bind_hostport, net_cfg.peer_hostport,
+                 (unsigned)net_cfg.session_id);
+-            return 1;
++            { PS5_NOTE("[main] return 1 (#27 line %d)", __LINE__); return 1; }
+         }
+         /* Resolve which host PlayerInput feeds this peer's net sample.
+          * Auto (-1): always prefer dashboard P1 ("PLAYER N / NETPLAY") — that
+@@ -21740,7 +21793,7 @@
+         if (nrc != 0) {
+             const char* const why = netplay_start_failure(nrc, net_cfg);
+             if (!g_netplay_from_lobby)
+-                return 1;
++                { PS5_NOTE("[main] return 1 (#28 line %d)", __LINE__); return 1; }
+             /* A match from the launcher returns to the room, where the
+              * status line shows the sentence. No session is open and the
+              * guest is not entered: see the scheduler. */
+@@ -22216,7 +22269,7 @@
+         std::string error;
+         if (!PSXRecompV4::mod_runtime_commit(resolved_disc, &error)) {
+             std::fprintf(stderr, "psxrecomp: restart preparation failed: %s\n", error.c_str());
+-            return 1;
++            { PS5_NOTE("[main] return 1 (#29 line %d)", __LINE__); return 1; }
+         }
+         if (!start_mod_session(false)) return 1;
+         disc_path_str = session_disc_path(resolved_disc);
+@@ -22469,7 +22522,7 @@
+                          "psxrecomp: relaunch after generate/rebuild\n");
+             psx_game_codegen_relaunch_or_exit(disc_for_relaunch);
+             SDL_Quit();
+-            return 1;
++            { PS5_NOTE("[main] return 1 (#30 line %d)", __LINE__); return 1; }
+         }
+ #endif
+ 
+@@ -22768,7 +22821,7 @@
+                             "required but no validated dump — aborting\n",
+                             (unsigned)g_lnch_session_bios_crc);
+                         SDL_Quit();
+-                        return 1;
++                        { PS5_NOTE("[main] return 1 (#31 line %d)", __LINE__); return 1; }
+                     }
+                     if (session_path.empty()) {
+                         std::filesystem::path ob =
+@@ -22798,7 +22851,7 @@
+                                      "for rematch: %s\n",
+                                      mod_error.c_str());
+                         SDL_Quit();
+-                        return 1;
++                        { PS5_NOTE("[main] return 1 (#32 line %d)", __LINE__); return 1; }
+                     }
+                 } else if (!PSXRecompV4::mod_runtime_commit(resolved_disc,
+                                                             &mod_error)) {
+@@ -22807,7 +22860,7 @@
+                                  "mods: %s\n",
+                                  mod_error.c_str());
+                     SDL_Quit();
+-                    return 1;
++                    { PS5_NOTE("[main] return 1 (#33 line %d)", __LINE__); return 1; }
+                 }
+                 timing.success();
+             }
+@@ -22830,7 +22883,7 @@
+             }
+             if (!start_mod_session(net_cfg.enabled)) {
+                 SDL_Quit();
+-                return 1;
++                { PS5_NOTE("[main] return 1 (#34 line %d)", __LINE__); return 1; }
+             }
+             disc_path_str = session_disc_path(resolved_disc);
+             std::printf("psxrecomp: rematch from lobby (netplay=%d)\n",

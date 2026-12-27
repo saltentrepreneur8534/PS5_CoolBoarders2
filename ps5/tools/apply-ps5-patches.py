@@ -2,6 +2,7 @@
 """Idempotently patch .deps/cb2-upstream for PS5 (RADV VK_KHR_display, Zen 2 fibers, no OpenGL)."""
 import pathlib
 import re
+import subprocess
 import sys
 
 upstream = pathlib.Path(sys.argv[1]).resolve()
@@ -470,3 +471,120 @@ if "PS5_DEFAULT_GAMEPAD_PATCHED" not in mt:
 if changed_main:
     main_cpp.write_text(mt, encoding="utf-8")
     print("Patched main.cpp (PS5 crash signal hook + default DualSense slots)")
+# 10. Widescreen 3D frustum clipper fix (SCUS_943.58 func_80020E1C -> 0x800502CC/D0 + gpu.c)
+gpu_c = psx_root / "runtime/src/gpu.c"
+gpu_orig = gpu_c.read_text(encoding="utf-8")
+if "CB2_WS_FRUSTUM_FIX" in gpu_orig:
+    print(f"ALREADY PATCHED: {gpu_c.relative_to(upstream)} (CB2_WS_FRUSTUM_FIX)")
+else:
+    anchor_pos = gpu_orig.find("ws_xnum = n / a;")
+    if anchor_pos == -1:
+        raise SystemExit("ERROR: ws_xnum = n / a; anchor not found in gpu.c")
+    fns = list(re.finditer(r"^(?:static\s+)?void\s+(\w+)\s*\([^)]*\)\s*\{", gpu_orig[:anchor_pos], re.M))
+    if not fns:
+        raise SystemExit("ERROR: enclosing setter function not found in gpu.c")
+    m_fn = fns[-1]
+    depth = 0
+    end_idx = None
+    for idx in range(m_fn.end() - 1, len(gpu_orig)):
+        ch = gpu_orig[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end_idx = idx
+                break
+    if end_idx is None:
+        raise SystemExit("ERROR: closing brace not found for gpu_ws_configure in gpu.c")
+    helper = (
+        "/* CB2_WS_FRUSTUM_FIX: widen Cool Boarders 2 3D frustum clipper (0x80020E1C -> 0x800502CC/D0) */\n"
+        "extern void psx_mod_write_word(uint32_t address, uint32_t value);\n"
+        "static int32_t  s_cb2_frustum_w  = 0;\n"
+        "static int32_t  s_cb2_frustum_h  = 0;\n"
+        "static uint32_t s_cb2_frustum_gp = 0;\n"
+        "\n"
+        "static void cb2_ws_frustum_apply_ram(void) {\n"
+        "    if (s_cb2_frustum_w <= 0 || s_cb2_frustum_h <= 0 || s_cb2_frustum_gp == 0)\n"
+        "        return;\n"
+        "    int32_t w = s_cb2_frustum_w;\n"
+        "    if (ws_xnum > 0 && ws_xden > ws_xnum) {\n"
+        "        w = (int32_t)(((int64_t)w * ws_xden + ws_xnum - 1) / ws_xnum) + 6;\n"
+        "    }\n"
+        "    int32_t half_w = w / 2;\n"
+        "    if (half_w <= 0) return;\n"
+        "    int32_t slope_x     = (int32_t)(((int64_t)half_w << 12) / s_cb2_frustum_h);\n"
+        "    int32_t inv_slope_x = (int32_t)(((int64_t)s_cb2_frustum_h << 12) / half_w);\n"
+        "    psx_mod_write_word(s_cb2_frustum_gp + 88u, (uint32_t)slope_x);\n"
+        "    psx_mod_write_word(s_cb2_frustum_gp + 92u, (uint32_t)inv_slope_x);\n"
+        "    fprintf(stderr, \"[cb2-ws] frustum sync: orig_w=%d -> w=%d H=%d slope=%d inv=%d (x=%d/%d)\\n\",\n"
+        "            s_cb2_frustum_w, w, s_cb2_frustum_h, slope_x, inv_slope_x, ws_xnum, ws_xden);\n"
+        "}\n"
+        "\n"
+        "uint32_t cb2_ws_frustum_widen_a1(uint32_t a1_w, uint32_t a3_h, uint32_t gp) {\n"
+        "    int32_t w = (int32_t)a1_w;\n"
+        "    int32_t h = (int32_t)a3_h;\n"
+        "    if (w > 0 && h > 0) {\n"
+        "        s_cb2_frustum_w  = w;\n"
+        "        s_cb2_frustum_h  = h;\n"
+        "        s_cb2_frustum_gp = gp;\n"
+        "        if (ws_xnum > 0 && ws_xden > ws_xnum) {\n"
+        "            int32_t wide_w = (int32_t)(((int64_t)w * ws_xden + ws_xnum - 1) / ws_xnum) + 6;\n"
+        "            fprintf(stderr, \"[cb2-ws] frustum init: orig_w=%d -> wide_w=%d H=%d gp=0x%08x (x=%d/%d)\\n\",\n"
+        "                    w, wide_w, h, gp, ws_xnum, ws_xden);\n"
+        "            return (uint32_t)wide_w;\n"
+        "        }\n"
+        "    }\n"
+        "    return a1_w;\n"
+        "}\n"
+        "\n"
+    )
+    body = gpu_orig[m_fn.start():end_idx]
+    body = re.sub(r"\breturn\s*;", "{ cb2_ws_frustum_apply_ram(); return; }", body)
+    gpu_new = gpu_orig[:m_fn.start()] + helper + body + "\n    cb2_ws_frustum_apply_ram();\n" + gpu_orig[end_idx:]
+    gpu_c.write_text(gpu_new, encoding="utf-8")
+    print(f"PATCHED: {gpu_c.relative_to(upstream)} (CB2_WS_FRUSTUM_FIX)")
+
+scus_04 = upstream / "generated/SCUS_943.58_full_04.c"
+if scus_04.exists():
+    scus_orig = scus_04.read_text(encoding="utf-8")
+    if "CB2_WS_FRUSTUM_FIX" in scus_orig:
+        print(f"ALREADY PATCHED: {scus_04.relative_to(upstream)} (CB2_WS_FRUSTUM_FIX)")
+    else:
+        anchor = "    { uint32_t _pgx1 = cpu->gpr[5]; cpu->gpr[3] = (uint32_t)cpu->gpr[5] >> 31;"
+        fn_pos = scus_orig.find("void func_80020E1C(CPUState* cpu)")
+        if fn_pos == -1:
+            raise SystemExit("ERROR: func_80020E1C not found in SCUS_943.58_full_04.c")
+        hit_pos = scus_orig.find(anchor, fn_pos)
+        if hit_pos == -1 or hit_pos - fn_pos >= 2500:
+            raise SystemExit("ERROR: func_80020E1C anchor not found in SCUS_943.58_full_04.c")
+        inject = (
+            "    /* CB2_WS_FRUSTUM_FIX: widen 3D clipper width for active widescreen aspect */\n"
+            "    { extern uint32_t cb2_ws_frustum_widen_a1(uint32_t, uint32_t, uint32_t);\n"
+            "      cpu->gpr[5] = cb2_ws_frustum_widen_a1(cpu->gpr[5], cpu->gpr[7], cpu->gpr[28]); }\n"
+        )
+        scus_04.write_text(scus_orig[:hit_pos] + inject + scus_orig[hit_pos:], encoding="utf-8")
+        print(f"PATCHED: {scus_04.relative_to(upstream)} (CB2_WS_FRUSTUM_FIX)")
+# 11. Apply v0.2.0 4K RADV visual overhaul + 16:9 / 6x / 8x runtime patchset
+overhaul_patch = ps5_src.parent / "patches" / "v0.2.0-4k-radv-overhaul.patch"
+if not overhaul_patch.is_file():
+    raise SystemExit(f"ERROR: missing patch file: {overhaul_patch}")
+
+rev_chk = subprocess.run(
+    ["git", "apply", "--check", "--reverse", "--whitespace=nowarn", str(overhaul_patch)],
+    cwd=psx_root, capture_output=True, text=True, check=False,
+)
+if rev_chk.returncode == 0:
+    print("ALREADY PATCHED: psxrecomp (v0.2.0-4k-radv-overhaul.patch)")
+else:
+    fwd_chk = subprocess.run(
+        ["git", "apply", "--check", "--whitespace=nowarn", str(overhaul_patch)],
+        cwd=psx_root, capture_output=True, text=True, check=False,
+    )
+    if fwd_chk.returncode != 0:
+        raise SystemExit(f"ERROR: v0.2.0-4k-radv-overhaul.patch failed to apply:\n{fwd_chk.stderr}")
+    subprocess.run(
+        ["git", "apply", "--whitespace=nowarn", str(overhaul_patch)],
+        cwd=psx_root, check=True,
+    )
+    print("PATCHED: psxrecomp (v0.2.0-4k-radv-overhaul.patch)")

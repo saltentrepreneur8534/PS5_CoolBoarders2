@@ -346,6 +346,36 @@ if (( ${#GEN_FILES[@]} < 2 )); then
     exit 1
 fi
 
+echo "[2.5/4] Applying widescreen 3D frustum clipper fix (func_80020E1C)..."
+python3 - "$WORK/generated" <<'PYFRUSTUM'
+import pathlib, sys
+gen_dir = pathlib.Path(sys.argv[1])
+anchor = "    { uint32_t _pgx1 = cpu->gpr[5]; cpu->gpr[3] = (uint32_t)cpu->gpr[5] >> 31;"
+inject = (
+    "    /* CB2_WS_FRUSTUM_FIX: widen 3D clipper width for active widescreen aspect */\n"
+    "    { extern uint32_t cb2_ws_frustum_widen_a1(uint32_t, uint32_t, uint32_t);\n"
+    "      cpu->gpr[5] = cb2_ws_frustum_widen_a1(cpu->gpr[5], cpu->gpr[7], cpu->gpr[28]); }\n"
+)
+patched = False
+for cf in sorted(gen_dir.glob("SCUS_943.58_full_*.c")):
+    txt = cf.read_text(encoding="utf-8")
+    fn_pos = txt.find("void func_80020E1C(CPUState* cpu)")
+    if fn_pos == -1:
+        continue
+    if "CB2_WS_FRUSTUM_FIX" in txt:
+        patched = True
+        break
+    hit_pos = txt.find(anchor, fn_pos)
+    if hit_pos == -1 or hit_pos - fn_pos >= 2500:
+        raise SystemExit(f"ERROR: func_80020E1C anchor not found in {cf.name}")
+    cf.write_text(txt[:hit_pos] + inject + txt[hit_pos:], encoding="utf-8")
+    print(f"  patched {cf.name} (CB2_WS_FRUSTUM_FIX)")
+    patched = True
+    break
+if not patched:
+    raise SystemExit("ERROR: func_80020E1C not found in generated SCUS_943.58_full_*.c")
+PYFRUSTUM
+
 echo "[3/4] Cross-compiling ${#GEN_FILES[@]} generated C files for PS5 Zen 2..."
 CFLAGS=(
     --sysroot="$SDK/target"
@@ -452,6 +482,19 @@ echo "Upload the PPSA99396 folder to /data/homebrew/PPSA99396 on PS5."
 echo "================================================================"
 BUILDSH
 chmod +x "$stage/build.sh"
+
+# RELEASE_GATE_V020: fail loudly if stale 4:3 config or unpatched objects slip in
+grep -q 'aspect_ratio = "16:9"' "$stage/data/config/game.toml" || {
+    echo "ERROR: staged game.toml is missing aspect_ratio = \"16:9\"" >&2; exit 1; }
+grep -q 'internal_resolution = "6x"' "$stage/data/config/game.toml" || {
+    echo "ERROR: staged game.toml is missing internal_resolution = \"6x\"" >&2; exit 1; }
+grep -aFq '[cb2-ws] frustum' "$stage/prebuilt/runtime/psxrecomp/runtime/src/gpu.c.o" || {
+    echo "ERROR: staged gpu.c.o is missing CB2_WS_FRUSTUM_FIX" >&2; exit 1; }
+grep -aFq '[video] scale=' "$stage/prebuilt/runtime/psxrecomp/runtime/src/main.cpp.o" || {
+    echo "ERROR: staged main.cpp.o is missing v0.2.0 video override" >&2; exit 1; }
+grep -aFq 'conservative_rast' "$stage/prebuilt/runtime/psxrecomp/runtime/src/gpu_vk_renderer.c.o" || {
+    echo "ERROR: staged gpu_vk_renderer.c.o is missing 4K RADV overhaul" >&2; exit 1; }
+echo "Release gate PASSED: 16:9/6x game.toml + frustum + 4K RADV objects verified"
 
 # 9. Windows WSL2 double-click launcher (space-safe via WSLENV)
 cat > "$stage/build.cmd" <<'BUILDCMD'

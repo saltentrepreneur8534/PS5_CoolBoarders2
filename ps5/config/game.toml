@@ -1,5 +1,4 @@
-# Autofilled by tools/new_project_layout/probe_disc.py from your legal dump.
-# Review before shipping. Runtime quirks / overlay seeds still need hand work.
+# Cool Boarders 2 (USA) - PS5 4K RADV Showcase Configuration
 
 [game]
 name = "CoolBoarders2"
@@ -12,7 +11,6 @@ entry_pc = "0x800120FC"
 text_size = "0x00040800"
 stack_base = "0x801FFFF0"
 
-# Digests are for data Track 01 (first BINARY FILE / TRACK 01).
 [prepare_disc]
 out_dir = "disc"
 bin_name = "Cool Boarders 2 (USA) (Track 01).bin"
@@ -38,19 +36,26 @@ strict = true
 window_title = "CoolBoarders2 Recompiled"
 memcard_dir = "saves"
 overlay_cache = false
+disc_speed = "8x"
+fast_boot = true
 
 [video]
 renderer = "vulkan"
-aspect_ratio = "4:3"
-# PGXP depth buffer and seam expansion stay OFF: they did not close the snow
-# seams (those are in the original geometry) and the depth buffer made large
-# near polygons vanish (hill faces, half pipe, replays).
+internal_resolution = "6x"
+aspect_ratio = "16:9"
+texture_filtering = "xbr"
+antialiasing = true
+fmv_chroma_smoothing = true
+geometry_correction = true
+perspective_texturing = true
+pgxp_cpu_mode = true
+# PGXP depth buffer stays OFF: enabling it causes near snow faces & half-pipe to vanish.
+pgxp_depth_buffer = false
+pgxp_seam = "off"
 
 [controller]
 default_mode = "digital"
 
-# Online mount gate: digests + track count + optional TOC fingerprint
-# (see docs/NETPLAY.md).
 [netplay]
 require_cue = true
 required_tracks = 21
