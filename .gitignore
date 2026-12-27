@@ -1,0 +1,31 @@
+# Local dependencies, builds, and staging outputs
+.deps/
+.wip-*/
+build/
+dist/
+__pycache__/
+*.pyc
+
+# Strictly excluded: copyrighted game disc, BIOS dumps, generated C, and compiled PS5 binaries
+disc/
+generated/
+saves/
+userdata/
+*.bin
+*.cue
+*.iso
+*.chd
+*.img
+*.elf
+*.self
+*.fself
+*.prx
+*.o
+*.a
+*.so
+*.zip
+*.tar.gz
+*.log
+*.orig
+SCPH*.BIN
+scph*.bin
