@@ -1,4 +1,4 @@
-# PS5_CoolBoarders2 v0.2.0
+# PS5_CoolBoarders2 v0.2.1
 
 Native PlayStation 5 static recompilation port of **Cool Boarders 2** (USA, `SCUS-94358`) featuring a **4K RADV visual overhaul** and **edge-to-edge 16:9 widescreen**, built on [`CorrieDivitt/Cool-Boarders-2-recomp`](https://github.com/CorrieDivitt/Cool-Boarders-2-recomp), [`mstan/psxrecomp`](https://github.com/mstan/psxrecomp), and [`mihawk-99/PS5_Vulkan`](https://github.com/mihawk-99/PS5_Vulkan) (native RADV Vulkan).
 
@@ -8,11 +8,12 @@ Instead of running a software emulator, the original PS1 MIPS R3000A executable 
 
 ---
 
-## v0.2.0 Release Summary (4K RADV Overhaul & Edge-to-Edge 16:9 Widescreen)
+## v0.2.1 Release Summary (Vulkan Stability Fix, 4K RADV Overhaul & Edge-to-Edge 16:9)
 
 Version `v0.2.0` upgrades the verified `v0.1.0` PS1 baseline into a native 4K widescreen PS5 showcase (tested on PS5 Firmware `13.42` via Y2JB, `kstuff`, ShadowMountPlus, and PS5Upload):
 
 - **Edge-to-Edge 16:9 Widescreen (`CB2_WS_FRUSTUM_FIX`):** Fixes the vertical clipping bars at `12.5%` and `87.5%` screen width caused by hardcoded 4:3 frustum-plane math in `SCUS_943.58` (`func_80020E1C` -> `0x800502CC` / `0x800502D0`). Widens the 3D clipper dynamically across all nine 3D gameplay modes (`FREE`, `VS`, `HP`, `BP`, `TM`, `OMT`, `SBC1`, `SBC2`, `COMB`) and stays synced on live aspect changes, while keeping FMV and 2D screens properly pillarboxed at 4:3.
+- **Sustained 60 FPS Stability Fix (`PS5_WORK_CB_REUSE_FIX`):** Eliminated a Vulkan `s_work_pool` command-buffer handle leak in `gpu_vk_renderer.c` that caused progressive frame-time slowdown and CD-DA/audio stuttering during extended sessions (such as multi-race Competition mode). Verified locked `60.0 fps` across 21+ minutes of continuous play with zero gameplay audio underruns.
 - **Native 4K RADV Vulkan Pipeline:** Presents at `3840x2160` with `6x` internal resolution scaling by default (`6x`/`8x` override support), GPU xBR texture filtering (`geo_tex.frag`), anisotropic filtering, RDNA 2 conservative rasterization, 4K FXAA + FidelityFX CAS sharpening + bloom (`present.frag`), and FMV chroma smoothing.
 - **Safe PGXP Enhancements:** Geometry correction, perspective-correct texturing, and PGXP CPU mode enabled by default, with PGXP depth buffer kept off to avoid near-plane snow and half-pipe dropouts.
 - **Fast Loading & Native Zen 2 Execution:** `8x` virtual disc speed, fast boot, open-source **OpenBIOS** (zero proprietary Sony BIOS required), 21-track CD-DA music + SPU audio via `SDL_ps5audio`, and automatic Player 1 / Player 2 DualSense binding via `libScePad`.
@@ -36,10 +37,10 @@ sudo apt update && sudo apt install -y clang lld llvm python3
 
 ---
 
-## Quick Start: Using the Builder Kit (v0.2.0)
+## Quick Start: Using the Builder Kit (v0.2.1)
 
-1. Download **`PS5_CoolBoarders2-BuilderKit-Linux-v0.2.0.zip`** from the [**Releases**](https://github.com/saltentrepreneur8534/PS5_CoolBoarders2/releases/tag/v0.2.0) page and extract it.
-   - **SHA-256:** `fa25bf306a495089c4784ffbdea98ca2c56ccdaf501a419138f000add6efc0fe` (`96,091,466` bytes)
+1. Download **`PS5_CoolBoarders2-BuilderKit-Linux-v0.2.1.zip`** from the [**Releases**](https://github.com/saltentrepreneur8534/PS5_CoolBoarders2/releases/tag/v0.2.0) page and extract it.
+   - **SHA-256:** `c8f092d3a94098d088285bc5a468fd57f24f9486bf6cb2e7d47092ad49735f8d` (`96,091,812` bytes)
 2. Copy your entire 21-track **Cool Boarders 2 (USA)** dump (`.cue` + all 21 `.bin` files) into the kit's `disc/` folder.
 3. Run the builder:
    - **Windows (WSL2):** Double-click `build.cmd` (or run `build.cmd` from Command Prompt).
@@ -63,7 +64,7 @@ The Builder Kit verifies your disc, extracts `SCUS_943.58`, translates it into C
 ```
 
 2. Mount and launch **Cool Boarders 2** (`PPSA99396`) from the PS5 home screen using your homebrew mounter (such as ShadowMountPlus).
-3. When upgrading from `v0.1.0` to `v0.2.0`, overwrite both `eboot.bin` and `game.toml` inside `/data/homebrew/PPSA99396/` (keeping `/data/homebrew/PPSA99396/saves` intact).
+3. When upgrading from `v0.1.0` or `v0.2.0` to `v0.2.1`, overwrite both `eboot.bin` and `game.toml` inside `/data/homebrew/PPSA99396/` (keeping `/data/homebrew/PPSA99396/saves` intact).
 
 ---
 
@@ -90,7 +91,7 @@ If you want to rebuild the entire runtime, shaders, SDL3, and RADV stack from so
 2. Clone [`CorrieDivitt/Cool-Boarders-2-recomp`](https://github.com/CorrieDivitt/Cool-Boarders-2-recomp) (commit `8bf4ac4`) with its `psxrecomp` submodule (`b263b85`) into `.deps/cb2-upstream`.
 3. Place your 21-track *Cool Boarders 2 (USA)* dump into `.deps/cb2-upstream/disc/`, build the host `psxrecomp-game` tool, and generate `.deps/cb2-upstream/generated/SCUS_943.58_*.c`.
 4. Run `bash ps5/tools/build.sh` to apply all PS5 and v0.2.0 4K RADV/frustum patches (`apply-ps5-patches.py` + `ps5/patches/v0.2.0-4k-radv-overhaul.patch`), cross-compile, link, and sign `dist/PPSA99396/eboot.bin`.
-5. Run `bash ps5/tools/package-builder-kit.sh 0.2.0` to verify the release gate and package a clean-room Builder Kit ZIP.
+5. Run `bash ps5/tools/package-builder-kit.sh 0.2.1` to verify the release gate and package a clean-room Builder Kit ZIP.
 
 See [`SAVE_STATE.md`](SAVE_STATE.md) for the complete technical architecture, every PS5 bring-up and v0.2.0 engineering fix, and exact reproduction metrics.
 

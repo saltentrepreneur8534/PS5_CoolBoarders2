@@ -1,4 +1,4 @@
-# PS5_CoolBoarders2 Master Technical Report & Save State (v0.2.0)
+# PS5_CoolBoarders2 Master Technical Report & Save State (v0.2.1)
 
 This document records the exact engineering decisions, root causes, patches, upstream commits, and build parameters required to reproduce the **v0.2.0** 4K RADV + edge-to-edge 16:9 widescreen PS5 port of **Cool Boarders 2 (USA, SCUS-94358)** from scratch.
 
@@ -17,7 +17,7 @@ This document records the exact engineering decisions, root causes, patches, ups
 
 ---
 
-## 2. Engineering Log: Root Causes & Fixes (v0.1.0 -> v0.2.0)
+## 2. Engineering Log: Root Causes & Fixes (v0.1.0 -> v0.2.1)
 
 ### 2.1 Static `.bss` Memory Footprint (567.50 MiB -> 106.30 MiB)
 - **Symptom:** Immediate PS5 kernel panic on launch before user code ran.
@@ -57,14 +57,19 @@ This document records the exact engineering decisions, root causes, patches, ups
 ### 2.9 Clean-Room Builder Kit Release Gate (`RELEASE_GATE_V020`)
 - **Fix:** Added pipe-free `grep -aFq` verification checks to `ps5/tools/package-builder-kit.sh` that abort packaging if staged `game.toml` lacks `aspect_ratio = "16:9"` / `internal_resolution = "6x"` or if staged `gpu.c.o`, `main.cpp.o`, or `gpu_vk_renderer.c.o` are missing the v0.2.0 hooks.
 
+### 2.10 v0.2.1 Vulkan Work Command-Buffer Leak Fix (`PS5_WORK_CB_REUSE_FIX`)
+- **Symptom:** Progressive FPS drop (down to ~31-38 fps) accompanied by stuttering SFX, announcer, and CD-DA music after ~5-7 minutes of continuous play (notably across Competition Slope Qualifier and Race 2).
+- **Root Cause:** `begin_oneshot()` in `gpu_vk_renderer.c` called `vkAllocateCommandBuffers()` on every `gpu_sync()` without ever calling `vkFreeCommandBuffers()`. Because `vkResetCommandPool()` resets every allocated handle rather than freeing it, `s_work_pool` accumulated tens of thousands of leaked `VkCommandBuffer` handles, making every `gpu_sync()` linearly slower on the CPU.
+- **Fix:** Added section `#12` (`PS5_WORK_CB_REUSE_FIX`) to `ps5/tools/apply-ps5-patches.py` to reuse one persistent `s_work_cb_handle` and reset `s_work_pool` in O(1) time with flags `0`, plus a `s_work_cb_handle` release-gate check in `ps5/tools/package-builder-kit.sh`. Verified locked `60.0 fps` across a 21-minute Competition run with zero gameplay audio underruns.
+
 ---
 
-## 3. Verified v0.2.0 Save State Block
+## 3. Verified v0.2.1 Save State Block
 
 ```text
-=== PS5_COOLBOARDERS2 MASTER SAVE STATE (v0.2.0) ===
-DATE:           2026-12-27
-TAG / COMMIT:   v0.2.0 (21d26e46532ed402a3dfa80fa0056f5df8b50a11)
+=== PS5_COOLBOARDERS2 MASTER SAVE STATE (v0.2.1) ===
+DATE:           2026-12-28
+TAG / BRANCH:   v0.2.1 (main)
 TITLE:          Cool Boarders 2 (USA) - SCUS-94358
 PS5 TITLE ID:   PPSA99396
 CONTENT ID:     UP9000-PPSA99396_00-COOLBOARDERS2PS5
@@ -72,19 +77,22 @@ UPSTREAM PINS:
 - CorrieDivitt/Cool-Boarders-2-recomp : 8bf4ac4
 - mstan/psxrecomp                     : b263b85
 TARGET:         PlayStation 5 (Zen 2 -march=znver2, RADV Vulkan, FW 13.42 tested)
-STATUS:         RELEASED - 4K RADV OVERHAUL & EDGE-TO-EDGE 16:9 WIDESCREEN (v0.2.0)
-- Verified on PS5 from clean-room Builder Kit build:
-  [video] scale=6x ir=-106 aspect=16:9 texfilter=3 geom=1 persp=1
-  [vk] swapchain=3840x2160 scale=6x texfilter=3 conservative_rast=1
+STATUS:         RELEASED - 4K RADV, 16:9 WIDESCREEN & VULKAN CB LEAK FIX (v0.2.1)
+- Verified on PS5 across a 21-minute multi-race Competition run:
+  - Locked 60.0 fps, vk present 0.3-0.9 ms, guest 8.0-11.2 ms
+  - Zero gameplay audio underruns, steady CD-DA (+375 sectors/5s)
+  - [video] scale=6x ir=-106 aspect=16:9 texfilter=3 geom=1 persp=1
+  - [vk] swapchain=3840x2160 scale=6x texfilter=3 conservative_rast=1
 - FMV/2D auto-pillarboxed (force43=1, 480..3360); 3D gameplay edge-to-edge (0..3840)
 - Zero vertical 12.5%/87.5% clipping bars across gameplay modes (CB2_WS_FRUSTUM_FIX)
-- Fresh-clone apply-ps5-patches.py verification: 0 differences across CMakeLists.txt & psxrecomp/runtime/
+- Zero s_work_pool command-buffer growth across extended sessions (PS5_WORK_CB_REUSE_FIX)
+- apply-ps5-patches.py (12 sections): verified fresh & idempotent pass
 VERIFIED ARTIFACTS:
-- Builder Kit ZIP  : PS5_CoolBoarders2-BuilderKit-Linux-v0.2.0.zip (96,091,466 bytes)
-- Builder Kit SHA  : fa25bf306a495089c4784ffbdea98ca2c56ccdaf501a419138f000add6efc0fe
+- Builder Kit ZIP  : PS5_CoolBoarders2-BuilderKit-Linux-v0.2.1.zip (96,091,812 bytes)
+- Builder Kit SHA  : c8f092d3a94098d088285bc5a468fd57f24f9486bf6cb2e7d47092ad49735f8d
 - Clean-Room Audit : 0 disc images, 0 generated C files, 0 compiled eboot binaries
-- Local eboot.bin  : 38,277,962 bytes (NOT distributed)
-- Local eboot SHA  : 627890f2505cd75180239c793e7badbfbc7fca85c10b286daa14dc8ca3f4f8dd
+- Local eboot.bin  : 38,278,346 bytes (NOT distributed)
+- Local eboot SHA  : 19869cb8f66d8b615f655623c7d13c92544df9bff165696ab5aee7f069f6759d
 - Static .bss      : 106.30 MiB (down from 567.50 MiB)
 === END SAVE STATE ===
 ```

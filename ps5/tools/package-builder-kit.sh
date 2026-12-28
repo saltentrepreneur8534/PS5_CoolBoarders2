@@ -494,6 +494,8 @@ grep -aFq '[video] scale=' "$stage/prebuilt/runtime/psxrecomp/runtime/src/main.c
     echo "ERROR: staged main.cpp.o is missing v0.2.0 video override" >&2; exit 1; }
 grep -aFq 'conservative_rast' "$stage/prebuilt/runtime/psxrecomp/runtime/src/gpu_vk_renderer.c.o" || {
     echo "ERROR: staged gpu_vk_renderer.c.o is missing 4K RADV overhaul" >&2; exit 1; }
+grep -aFq 's_work_cb_handle' "$stage/prebuilt/runtime/psxrecomp/runtime/src/gpu_vk_renderer.c.o" || {
+    echo "ERROR: staged gpu_vk_renderer.c.o is missing PS5_WORK_CB_REUSE_FIX" >&2; exit 1; }
 echo "Release gate PASSED: 16:9/6x game.toml + frustum + 4K RADV objects verified"
 
 # 9. Windows WSL2 double-click launcher (space-safe via WSLENV)

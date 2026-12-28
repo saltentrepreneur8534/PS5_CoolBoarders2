@@ -2,6 +2,21 @@
 
 All notable changes to **PS5_CoolBoarders2** (`PPSA99396`) are documented in this file.
 
+## [0.2.1] - 2026-12-28
+
+Extended-session performance and audio stability fix for **Cool Boarders 2 (USA, SCUS-94358)** on PlayStation 5.
+
+### Fixed
+- **Vulkan Work Command-Buffer Leak (`PS5_WORK_CB_REUSE_FIX`):** Reused one persistent `VkCommandBuffer` (`s_work_cb_handle`) in `gpu_vk_renderer.c` instead of calling `vkAllocateCommandBuffers()` on every `gpu_sync()` without freeing handles, and reset `s_work_pool` with flag `0` instead of `VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT`. Eliminates progressive slowdown and CD-DA/SFX audio stuttering during extended gameplay (such as multi-race Competition sessions).
+
+### Added
+- **Automated Patcher & Release Gate:** Added section `#12` (`PS5_WORK_CB_REUSE_FIX`) to `ps5/tools/apply-ps5-patches.py` (verified idempotent on fresh and repeat passes) and added a `s_work_cb_handle` object verification check to `ps5/tools/package-builder-kit.sh`.
+
+### Verified On Hardware
+- Tested across a continuous 21-minute multi-race Competition session on PlayStation 5 (Firmware 13.42, Y2JB + `kstuff` + ShadowMountPlus + PS5Upload): locked `60.0 fps`, flat Vulkan present times (`0.3-0.9 ms`), steady guest frame times (`8.0-11.2 ms`), zero gameplay audio underruns, and full-speed CD-DA streaming (`+375` sectors per 5s).
+
+---
+
 ## [0.2.0] - 2026-12-27
 
 Native 4K RADV visual overhaul and edge-to-edge 16:9 widescreen release for **Cool Boarders 2 (USA, SCUS-94358)**.

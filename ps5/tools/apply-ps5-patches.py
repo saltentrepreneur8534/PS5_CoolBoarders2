@@ -588,3 +588,96 @@ else:
         cwd=psx_root, check=True,
     )
     print("PATCHED: psxrecomp (v0.2.0-4k-radv-overhaul.patch)")
+
+# 12. Fix Vulkan s_work_pool command buffer leak (reuses one persistent work CB)
+vk_c = psx_root / "runtime/src/gpu_vk_renderer.c"
+if vk_c.exists():
+    vk_orig = vk_c.read_text(encoding="utf-8")
+    if "PS5_WORK_CB_REUSE_FIX" in vk_orig:
+        print(f"ALREADY PATCHED: {vk_c.relative_to(upstream)} (PS5_WORK_CB_REUSE_FIX)")
+    else:
+        old_block = (
+            "static VkCommandBuffer s_work_cb;\n\n"
+            "static VkCommandBuffer begin_oneshot(void) {\n"
+            "    s_perf_cur.oneshots++;\n"
+            "    if (s_work_cb) return s_work_cb;\n"
+            "    VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };\n"
+            "    ai.commandPool = s_work_pool;\n"
+            "    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;\n"
+            "    ai.commandBufferCount = 1;\n"
+            "    VkCommandBuffer cb;\n"
+            "    if (p_vkAllocateCommandBuffers(s_dev, &ai, &cb) != VK_SUCCESS) return VK_NULL_HANDLE;\n"
+            "    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };\n"
+            "    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;\n"
+            "    p_vkBeginCommandBuffer(cb, &bi);\n"
+            "    s_work_cb = cb;\n"
+            "    return cb;\n"
+            "}\n\n"
+            "/* Finish a logical operation but keep the shared command buffer open. */\n"
+            "static void end_oneshot(VkCommandBuffer cb) {\n"
+            "    (void)cb;\n"
+            "    s_work_pending = 1;\n"
+            "}\n\n"
+            "static void flush_work(void) {\n"
+            "    if (!s_work_cb) return;\n"
+            "    p_vkEndCommandBuffer(s_work_cb);\n"
+            "    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };\n"
+            "    si.commandBufferCount = 1;\n"
+            "    si.pCommandBuffers = &s_work_cb;\n"
+            "    p_vkQueueSubmit(s_queue, 1, &si, VK_NULL_HANDLE);\n"
+            "    s_perf_cur.submits++;\n"
+            "    s_work_cb = VK_NULL_HANDLE;\n"
+            "}"
+        )
+        new_block = (
+            "/* PS5_WORK_CB_REUSE_FIX: reuse one persistent work CB instead of leaking a new\n"
+            " * VkCommandBuffer handle into s_work_pool on every gpu_sync(). */\n"
+            "static VkCommandBuffer s_work_cb;\n"
+            "static VkCommandBuffer s_work_cb_handle;\n\n"
+            "static VkCommandBuffer begin_oneshot(void) {\n"
+            "    s_perf_cur.oneshots++;\n"
+            "    if (s_work_cb) return s_work_cb;\n"
+            "    if (!s_work_cb_handle) {\n"
+            "        VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };\n"
+            "        ai.commandPool = s_work_pool;\n"
+            "        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;\n"
+            "        ai.commandBufferCount = 1;\n"
+            "        if (p_vkAllocateCommandBuffers(s_dev, &ai, &s_work_cb_handle) != VK_SUCCESS)\n"
+            "            return VK_NULL_HANDLE;\n"
+            "    }\n"
+            "    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };\n"
+            "    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;\n"
+            "    p_vkBeginCommandBuffer(s_work_cb_handle, &bi);\n"
+            "    s_work_cb = s_work_cb_handle;\n"
+            "    return s_work_cb;\n"
+            "}\n\n"
+            "/* Finish a logical operation but keep the shared command buffer open. */\n"
+            "static void end_oneshot(VkCommandBuffer cb) {\n"
+            "    (void)cb;\n"
+            "    s_work_pending = 1;\n"
+            "}\n\n"
+            "static void flush_work(void) {\n"
+            "    if (!s_work_cb) return;\n"
+            "    p_vkEndCommandBuffer(s_work_cb);\n"
+            "    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };\n"
+            "    si.commandBufferCount = 1;\n"
+            "    si.pCommandBuffers = &s_work_cb;\n"
+            "    p_vkQueueSubmit(s_queue, 1, &si, VK_NULL_HANDLE);\n"
+            "    s_perf_cur.submits++;\n"
+            "    s_work_pending = 1;\n"
+            "    s_work_cb = VK_NULL_HANDLE;\n"
+            "}"
+        )
+        old_reset = "        p_vkResetCommandPool(s_dev, s_work_pool, VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT);"
+        new_reset = "        p_vkResetCommandPool(s_dev, s_work_pool, 0);"
+        old_destroy = "    if (s_work_pool) p_vkDestroyCommandPool(s_dev, s_work_pool, NULL);"
+        new_destroy = (
+            "    if (s_work_pool) { p_vkDestroyCommandPool(s_dev, s_work_pool, NULL); s_work_pool = VK_NULL_HANDLE; }\n"
+            "    s_work_cb_handle = VK_NULL_HANDLE; s_work_cb = VK_NULL_HANDLE;"
+        )
+        for label, needle in [("begin_oneshot/flush_work", old_block), ("reset pool", old_reset), ("destroy pool", old_destroy)]:
+            if needle not in vk_orig:
+                raise SystemExit(f"ERROR: PS5_WORK_CB_REUSE_FIX anchor not found: {label}")
+        vk_new = vk_orig.replace(old_block, new_block, 1).replace(old_reset, new_reset, 1).replace(old_destroy, new_destroy, 1)
+        vk_c.write_text(vk_new, encoding="utf-8")
+        print(f"PATCHED: {vk_c.relative_to(upstream)} (PS5_WORK_CB_REUSE_FIX)")
