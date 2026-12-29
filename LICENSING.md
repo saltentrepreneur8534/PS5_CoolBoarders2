@@ -34,3 +34,8 @@ Because both `Cool-Boarders-2-recomp` and `psxrecomp` are licensed under the **P
 ## Trademarks
 
 PlayStation, PS1, PS5, DualSense, and Cool Boarders 2 are trademarks or registered trademarks of Sony Interactive Entertainment Inc., UEP Systems, or their respective owners. This project is an independent, unofficial homebrew effort and is not affiliated with or endorsed by any rights holder.
+
+### xBRZ 1.9
+- **Author:** Zenju
+- **License:** GNU General Public License v3.0 (GPL-3.0) - full text in [`licenses/xBRZ-License.txt`](licenses/xBRZ-License.txt)
+- **Usage:** Cross-compiled via `ps5/tools/setup-xbrz.sh` into `.deps/xbrz-ps5/lib/libxbrz.a` and used by `ps5/src/ps5_xbrz_cache.c` for async 4x 2D/UI upscaling.

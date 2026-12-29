@@ -1,4 +1,4 @@
-# PS5_CoolBoarders2 Master Technical Report & Save State (v0.2.1)
+# PS5_CoolBoarders2 Master Technical Report & Save State (v0.3.0)
 
 This document records the exact engineering decisions, root causes, patches, upstream commits, and build parameters required to reproduce the **v0.2.0** 4K RADV + edge-to-edge 16:9 widescreen PS5 port of **Cool Boarders 2 (USA, SCUS-94358)** from scratch.
 
@@ -17,7 +17,7 @@ This document records the exact engineering decisions, root causes, patches, ups
 
 ---
 
-## 2. Engineering Log: Root Causes & Fixes (v0.1.0 -> v0.2.1)
+## 2. Engineering Log: Root Causes & Fixes (v0.1.0 -> v0.3.0)
 
 ### 2.1 Static `.bss` Memory Footprint (567.50 MiB -> 106.30 MiB)
 - **Symptom:** Immediate PS5 kernel panic on launch before user code ran.
@@ -64,12 +64,18 @@ This document records the exact engineering decisions, root causes, patches, ups
 
 ---
 
-## 3. Verified v0.2.1 Save State Block
+### 2.11 v0.3.0 Motion Flicker Fix, Tighter 3D Seams & Zen 2 4x xBRZ 1.9 Cache
+- **3D Flicker & Slope Shimmer:** Split 2D UI from 3D geometry explicitly via `a_raw` bits (`is_2d`, `is_xbrz`, `xbrz_stp`), removed the `0.5 -> 1.0` nearest-neighbor cliff in `geo_tex.frag`, replaced integer-snapping aniso with a fixed 4-tap continuous bilinear `aniso_bilerp`, and gated hardware conservative rasterization off by default (`PSX_VK_CONSERVATIVE_RAST=1` opt-in) to stop grazing sliver flashes on boarder and prop models.
+- **Geometry Seams:** Ported area-gated, mitre-clamped `vk_seam_expand()` (`0.28` native px default, `PSX_VK_SEAM_PX` override, skipped on `< 24 px^2` character tris) to `gpu_vk_renderer.c` with barycentric UV/RGB/`q` extrapolation.
+- **Zen 2 4x xBRZ 1.9 Cache:** Added `ps5/src/ps5_xbrz_cache.{h,c}` + `ps5/tools/setup-xbrz.sh` backed by a persistent `4096x4096` Vulkan atlas (`set = 0, binding = 1` `u_xbrz`) with 16x16 VRAM gen tracking, 1-px transparent-border RGB dilation, mixed-STP fallback, and a 4-mutation churn guard.
+- **Present Pass Balance:** Weighted CAS delta by `(1.0 - edge_blend)` at `0.30` strength so FXAA owns detected edges, and tightened alpine snow bloom (`0.86` threshold, `0.14` gain).
+
+## 3. Verified v0.3.0 Save State Block
 
 ```text
-=== PS5_COOLBOARDERS2 MASTER SAVE STATE (v0.2.1) ===
+=== PS5_COOLBOARDERS2 MASTER SAVE STATE (v0.3.0) ===
 DATE:           2026-12-28
-TAG / BRANCH:   v0.2.1 (main)
+TAG / BRANCH:   v0.3.0 / 100037c (main)
 TITLE:          Cool Boarders 2 (USA) - SCUS-94358
 PS5 TITLE ID:   PPSA99396
 CONTENT ID:     UP9000-PPSA99396_00-COOLBOARDERS2PS5
@@ -77,7 +83,7 @@ UPSTREAM PINS:
 - CorrieDivitt/Cool-Boarders-2-recomp : 8bf4ac4
 - mstan/psxrecomp                     : b263b85
 TARGET:         PlayStation 5 (Zen 2 -march=znver2, RADV Vulkan, FW 13.42 tested)
-STATUS:         RELEASED - 4K RADV, 16:9 WIDESCREEN & VULKAN CB LEAK FIX (v0.2.1)
+STATUS:         RELEASED - FLICKER FIX, TIGHTER SEAMS & ZEN 2 4X XBRZ 1.9 (v0.3.0)
 - Verified on PS5 across a 21-minute multi-race Competition run:
   - Locked 60.0 fps, vk present 0.3-0.9 ms, guest 8.0-11.2 ms
   - Zero gameplay audio underruns, steady CD-DA (+375 sectors/5s)
@@ -88,7 +94,7 @@ STATUS:         RELEASED - 4K RADV, 16:9 WIDESCREEN & VULKAN CB LEAK FIX (v0.2.1
 - Zero s_work_pool command-buffer growth across extended sessions (PS5_WORK_CB_REUSE_FIX)
 - apply-ps5-patches.py (12 sections): verified fresh & idempotent pass
 VERIFIED ARTIFACTS:
-- Builder Kit ZIP  : PS5_CoolBoarders2-BuilderKit-Linux-v0.2.1.zip (96,091,812 bytes)
+- Builder Kit ZIP  : PS5_CoolBoarders2-BuilderKit-Linux-v0.3.0.zip (96,535,736 bytes, SHA-256 dc83838397f0b5bfba6aaa729917ee2289612aa96279ae186e51df1bd5ea4d90)
 - Builder Kit SHA  : c8f092d3a94098d088285bc5a468fd57f24f9486bf6cb2e7d47092ad49735f8d
 - Clean-Room Audit : 0 disc images, 0 generated C files, 0 compiled eboot binaries
 - Local eboot.bin  : 38,278,346 bytes (NOT distributed)
