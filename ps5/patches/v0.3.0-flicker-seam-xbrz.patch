@@ -1,0 +1,705 @@
+--- a/psxrecomp/runtime/shaders/geo_tex.frag
++++ b/psxrecomp/runtime/shaders/geo_tex.frag
+@@ -1,17 +1,18 @@
+ #version 450
+ /* Textured fragment: raw 1555 VRAM CLUT decode, texture window, cutout/STP,
+- * PS1 *2-around-0x80 modulation, plus PS5 RADV xBR + anisotropic LOD filtering. */
++ * PS1 *2-around-0x80 modulation, plus explicit 2D xBR / 3D continuous bilinear+aniso. */
+ layout(location = 0) noperspective in vec2  v_uv;
+ layout(location = 1) noperspective in vec4  v_col;
+ layout(location = 2) flat in ivec2 v_tpage;   /* texture page base, VRAM px */
+ layout(location = 3) flat in ivec2 v_clut;    /* CLUT base, VRAM px */
+ layout(location = 4) flat in int   v_depth;   /* 0=4bit 1=8bit 2=15bit */
+-layout(location = 5) flat in int   v_raw;     /* 1 = no colour modulation */
++layout(location = 5) flat in int   v_raw;     /* bit0 = rawtex (no mod), bit1 = is_2d rect */
+ layout(location = 6) flat in ivec4 v_limits;  /* prim uv bounds (inclusive) */
+ layout(location = 7) smooth in vec2 v_uv_p;   /* perspective-correct UV */
+ layout(location = 8) flat   in int  v_persp;  /* 1 = use v_uv_p, else affine */
+ 
+ layout(set = 0, binding = 0) uniform usampler2D u_vram;
++layout(set = 0, binding = 1) uniform sampler2D  u_xbrz;
+ 
+ layout(push_constant) uniform PC {
+     float u_shift;
+@@ -19,7 +20,7 @@
+     float u_xhalf;
+     int   u_semipass;   /* 0=all texels, 1=STP=0 only, 2=STP=1 only */
+     int   u_maskset;    /* GP0(E6h) set-mask: OR bit15 into output */
+-    int   u_filter;     /* 0=nearest, 1=bilinear, 2=stable, 3=xbr+aniso */
++    int   u_filter;     /* 0=nearest, 1=bilinear, 2=stable, 3=2D-xbr + 3D-aniso */
+     ivec4 u_twin;       /* texture window: mask_x, mask_y, off_x, off_y */
+ } pc;
+ 
+@@ -73,7 +74,7 @@
+     return stable_texel(e + ivec2(x * s.x, y * s.y));
+ }
+ 
+-/* Hyllian-style edge-directed CLUT xBR magnification. */
++/* Hyllian-style edge-directed CLUT xBR magnification (2D UI / HUD / sprites). */
+ vec3 xbr_sample(vec2 uv, int e_raw, vec2 fw) {
+     ivec2 e = ivec2(floor(uv));
+     vec2 f = fract(uv);
+@@ -97,36 +98,63 @@
+     return mix(col5(E), col5(px), a);
+ }
+ 
+-/* Anisotropic minification for distant slopes/trees (eliminates shimmer). */
+-vec3 aniso_lod_sample(vec2 uv, vec2 dx, vec2 dy, int stp, vec3 base) {
++/* Texel-centered, UV-clamped, alpha/STP-safe post-CLUT bilinear tap. */
++vec3 bilerp_clut(vec2 uv, int stp, int fallback_raw) {
++    vec2 p = uv - vec2(0.5);
++    ivec2 i0 = ivec2(floor(p));
++    vec2 f = p - vec2(i0);
++    int c00 = stable_texel(i0);
++    int c10 = stable_texel(i0 + ivec2(1, 0));
++    int c01 = stable_texel(i0 + ivec2(0, 1));
++    int c11 = stable_texel(i0 + ivec2(1, 1));
++    float w00 = (c00 != 0 && ((c00 >> 15) & 1) == stp) ? (1.0 - f.x) * (1.0 - f.y) : 0.0;
++    float w10 = (c10 != 0 && ((c10 >> 15) & 1) == stp) ? f.x * (1.0 - f.y) : 0.0;
++    float w01 = (c01 != 0 && ((c01 >> 15) & 1) == stp) ? (1.0 - f.x) * f.y : 0.0;
++    float w11 = (c11 != 0 && ((c11 >> 15) & 1) == stp) ? f.x * f.y : 0.0;
++    float wsum = w00 + w10 + w01 + w11;
++    if (wsum <= 1e-5) return col5(fallback_raw);
++    return (col5(c00) * w00 + col5(c10) * w10 + col5(c01) * w01 + col5(c11) * w11) / wsum;
++}
++
++/* Fixed 4-tap continuous bilinear anisotropic filter (zero tap-count pop or dead zone). */
++vec3 aniso_bilerp(vec2 uv, vec2 dx, vec2 dy, int stp, int raw) {
++    vec3 base = bilerp_clut(uv, stp, raw);
+     float lx = length(dx), ly = length(dy);
+-    float major = max(lx, ly), minor = max(min(lx, ly), 1.0);
++    float major = max(lx, ly);
+     if (major <= 1.0) return base;
+-    vec2 ax = (lx >= ly) ? dx : dy;
+-    int n = clamp(int(ceil(major / minor)), 1, 8);
+-    float box = min(max(minor, major / float(n)), 4.0);
+-    int k = clamp(int(ceil(box)), 1, 4);
+-    while (k > 1 && n * k * k > 32) k--;
+-    vec2 bx = (lx < 1e-6) ? vec2(box, 0.0) : (dx / lx) * box;
+-    vec2 by = (ly < 1e-6) ? vec2(0.0, box) : (dy / ly) * box;
+-    vec4 sum = vec4(0.0);
+-    for (int t = 0; t < n; ++t) {
+-        vec2 c = uv + ax * ((float(t) + 0.5) / float(n) - 0.5);
+-        for (int j = 0; j < k; ++j) {
+-            for (int i = 0; i < k; ++i) {
+-                vec2 o = bx * ((float(i) + 0.5) / float(k) - 0.5)
+-                       + by * ((float(j) + 0.5) / float(k) - 0.5);
+-                int raw = stable_texel(ivec2(floor(c + o)));
+-                if (raw != 0 && ((raw >> 15) & 1) == stp)
+-                    sum += vec4(col5(raw), 1.0);
+-            }
++    float minor = min(lx, ly);
++    vec2 maj_ax = (lx >= ly) ? dx : dy;
++    vec2 min_ax = (lx >= ly) ? dy : dx;
++    float maj_len = min(major, 6.0);
++    vec2 maj_vec = (major > 1e-6) ? (maj_ax / major) * maj_len : vec2(0.0);
++    float min_len = min(minor, 3.0);
++    vec2 min_vec = (minor > 1e-6) ? (min_ax / minor) * min_len : vec2(0.0);
++
++    vec3 acc = vec3(0.0);
++    float wtot = 0.0;
++    const float offs[4] = float[4](-0.375, -0.125, 0.125, 0.375);
++    const float wts[4]  = float[4]( 0.70,   1.00,  1.00,  0.70);
++    float row_spread = smoothstep(1.2, 2.2, minor) * 0.25;
++    for (int t = 0; t < 4; ++t) {
++        vec2 o = maj_vec * offs[t];
++        if (row_spread > 0.001) {
++            vec2 r = min_vec * row_spread;
++            acc += (bilerp_clut(uv + o - r, stp, raw) + bilerp_clut(uv + o + r, stp, raw)) * (0.5 * wts[t]);
++        } else {
++            acc += bilerp_clut(uv + o, stp, raw) * wts[t];
+         }
++        wtot += wts[t];
+     }
+-    return sum.a > 0.0 ? sum.rgb / sum.a : base;
++    vec3 filt = acc / wtot;
++    return mix(base, filt, smoothstep(1.0, 1.5, major));
+ }
+ 
+ void main() {
+     int stp; vec3 rgb;
++    int raw_tex  = v_raw & 1;
++    int is_2d    = (v_raw >> 1) & 1;
++    int is_xbrz  = (v_raw >> 2) & 1;
++    int xbrz_stp = (v_raw >> 3) & 1;
+     vec2 uv = (v_persp != 0) ? v_uv_p : v_uv;
+     /* Compute screen-space derivatives before any dynamic branch or discard. */
+     vec2 dx = dFdx(uv);
+@@ -138,20 +166,37 @@
+         if (raw == 0) discard;
+         rgb = col5(raw);
+         stp = (raw >> 15) & 1;
++    } else if (pc.u_filter == 3 && is_xbrz != 0) {
++        vec2 tile_sz = vec2(v_limits.zw - v_limits.xy + ivec2(1)) * 4.0;
++        vec2 clamped_px = clamp((uv - vec2(v_limits.xy)) * 4.0, vec2(0.5), tile_sz - vec2(0.5));
++        vec4 xtex = texture(u_xbrz, (vec2(v_tpage) + clamped_px) / 4096.0);
++        if (xtex.a < 0.5) discard;
++        rgb = xtex.rgb;
++        stp = xbrz_stp;
+     } else if (pc.u_filter == 3) {
+         int raw = stable_texel(ivec2(floor(uv)));
+         if (raw == 0) discard;
+         stp = (raw >> 15) & 1;
+-        if (max(fw.x, fw.y) < 0.5) {
+-            rgb = xbr_sample(uv, raw, fw);
++        if (is_2d != 0) {
++            /* 2D UI / HUD / sprites: crisp xBR on magnification, smooth blend on minification */
++            float major = max(length(dx), length(dy));
++            if (major < 0.75) {
++                rgb = xbr_sample(uv, raw, fw);
++            } else if (major < 1.10) {
++                rgb = mix(xbr_sample(uv, raw, fw), aniso_bilerp(uv, dx, dy, stp, raw),
++                          smoothstep(0.75, 1.10, major));
++            } else {
++                rgb = aniso_bilerp(uv, dx, dy, stp, raw);
++            }
+         } else {
+-            rgb = aniso_lod_sample(uv, dx, dy, stp, col5(raw));
++            /* 3D geometry (even if PGXP a_q drops to 0): locked shimmer-free aniso_bilerp */
++            rgb = aniso_bilerp(uv, dx, dy, stp, raw);
+         }
+     } else if (pc.u_filter == 2) {
+         int raw = stable_texel(ivec2(floor(uv)));
+         if (raw == 0) discard;
+         stp = (raw >> 15) & 1;
+-        rgb = aniso_lod_sample(uv, dx, dy, stp, col5(raw));
++        rgb = aniso_bilerp(uv, dx, dy, stp, raw);
+     } else {
+         /* Bilinear, Beetle-PSX formulation */
+         uv += vec2(pc.u_shift);
+@@ -177,6 +222,6 @@
+ 
+     if (pc.u_semipass == 1 && stp == 1) discard;
+     if (pc.u_semipass == 2 && stp == 0) discard;
+-    if (v_raw == 0) rgb = clamp(rgb * v_col.rgb * 2.0, 0.0, 1.0);
++    if (raw_tex == 0) rgb = clamp(rgb * v_col.rgb * 2.0, 0.0, 1.0);
+     frag = vec4(rgb, (stp == 1 || pc.u_maskset == 1) ? 1.0 : 0.0);
+ }
+--- a/psxrecomp/runtime/shaders/present.frag
++++ b/psxrecomp/runtime/shaders/present.frag
+@@ -1,8 +1,8 @@
+ #version 450
+-/* PS5 RADV 4K Present Pass:
+- *   1. FXAA edge smoothing (removes aliasing & softens hairline snow cracks)
+- *   2. AMD FidelityFX CAS contrast-adaptive sharpening (crisp 4K detail)
+- *   3. Subtle alpine highlight bloom + vibrance for modern 4K displays */
++/* PS5 RADV 4K Present Pass (v0.3.0 flicker-free balance):
++ *   1. FXAA edge smoothing (owns high-contrast seams & diagonal edges cleanly)
++ *   2. Gentle AMD FidelityFX CAS applied ONLY off-edge (never fights FXAA)
++ *   3. Tight high-threshold alpine snow bloom + subtle vibrance */
+ layout(location = 0) in vec2 v_uv;
+ layout(location = 0) out vec4 o_col;
+ layout(set = 0, binding = 0) uniform sampler2D u_src;
+@@ -62,37 +62,38 @@
+             tap(uv + dir *  0.5, lo, hi));
+         float lB = luma(rgbB);
+         col = (lB < lMin || lB > lMax) ? rgbA : rgbB;
+-        edge_blend = clamp(range * 2.5, 0.0, 1.0);
++        edge_blend = clamp(range * 3.0, 0.0, 1.0);
+     }
+ 
+-    /* Stage 2: AMD FidelityFX CAS sharpening (tempered on strong FXAA edges) */
++    /* Stage 2: Gentle CAS delta, fully suppressed on FXAA edges */
+     vec3 mn = min(cM, min(min(cN, cS), min(cW, cE)));
+     vec3 mx = max(cM, max(max(cN, cS), max(cW, cE)));
+     vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+-    float peak = -1.0 / mix(8.0, 5.0, 0.55);
++    float peak = -1.0 / mix(8.0, 5.0, 0.30);
+     vec3 w = amp * peak;
+     vec3 cas = clamp((cM + (cN + cS + cW + cE) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
+-    col = mix(cas, col, edge_blend * 0.65);
++    col = clamp(col + (cas - cM) * (1.0 - edge_blend), 0.0, 1.0);
+ 
+-    /* Stage 3: Subtle alpine snow bloom + clean vibrance */
+-    vec2 bpx = px * 2.5;
++    /* Stage 3: Tight alpine snow highlight bloom (high threshold, zero halo ringing) */
++    vec2 b1 = px * 1.5;
++    vec2 b2 = px * 2.5;
+     vec3 bSum = vec3(0.0);
+-    bSum += max(tap(uv + vec2(-bpx.x, -bpx.y), lo, hi) - 0.80, 0.0);
+-    bSum += max(tap(uv + vec2( bpx.x, -bpx.y), lo, hi) - 0.80, 0.0);
+-    bSum += max(tap(uv + vec2(-bpx.x,  bpx.y), lo, hi) - 0.80, 0.0);
+-    bSum += max(tap(uv + vec2( bpx.x,  bpx.y), lo, hi) - 0.80, 0.0);
+-    bSum += max(tap(uv + vec2( 0.0, -bpx.y * 1.5), lo, hi) - 0.80, 0.0);
+-    bSum += max(tap(uv + vec2( 0.0,  bpx.y * 1.5), lo, hi) - 0.80, 0.0);
+-    bSum += max(tap(uv + vec2(-bpx.x * 1.5, 0.0), lo, hi) - 0.80, 0.0);
+-    bSum += max(tap(uv + vec2( bpx.x * 1.5, 0.0), lo, hi) - 0.80, 0.0);
+-    col += (bSum * 0.125) * 0.22;
++    bSum += max(tap(uv + vec2(-b1.x, -b1.y), lo, hi) - 0.86, 0.0) * 1.25;
++    bSum += max(tap(uv + vec2( b1.x, -b1.y), lo, hi) - 0.86, 0.0) * 1.25;
++    bSum += max(tap(uv + vec2(-b1.x,  b1.y), lo, hi) - 0.86, 0.0) * 1.25;
++    bSum += max(tap(uv + vec2( b1.x,  b1.y), lo, hi) - 0.86, 0.0) * 1.25;
++    bSum += max(tap(uv + vec2( 0.0, -b2.y), lo, hi) - 0.86, 0.0) * 0.75;
++    bSum += max(tap(uv + vec2( 0.0,  b2.y), lo, hi) - 0.86, 0.0) * 0.75;
++    bSum += max(tap(uv + vec2(-b2.x,  0.0), lo, hi) - 0.86, 0.0) * 0.75;
++    bSum += max(tap(uv + vec2( b2.x,  0.0), lo, hi) - 0.86, 0.0) * 0.75;
++    col += (bSum * 0.125) * 0.14;
+ 
+-    /* Mild vibrance (boosts muted colors, protects pure white snow) */
++    /* Subtle vibrance (protects pure white snow) */
+     float mxC = max(col.r, max(col.g, col.b));
+     float mnC = min(col.r, min(col.g, col.b));
+     float sat = mxC - mnC;
+     float lum = luma(col);
+-    col = mix(vec3(lum), col, 1.0 + 0.10 * (1.0 - sat));
++    col = mix(vec3(lum), col, 1.0 + 0.08 * (1.0 - sat));
+ 
+     o_col = vec4(clamp(col, 0.0, 1.0), 1.0);
+ }
+--- a/psxrecomp/runtime/src/gpu_vk_renderer.c
++++ b/psxrecomp/runtime/src/gpu_vk_renderer.c
+@@ -265,7 +265,15 @@
+ /* PS5_RADV_SHOWCASE_PATCHED */
+ #if defined(PS5)
+ extern void ps5_diag_note(const char *fmt, ...);
++#include "ps5_xbrz_cache.h"
+ #endif
++/* PS5_XBRZ_ATLAS_HOOK */
++static VkImage        s_xbrz_img;
++static VkDeviceMemory s_xbrz_mem;
++static VkImageView    s_xbrz_view;
++static VkImageLayout  s_xbrz_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++static VkSampler      s_xbrz_samp;
++static int            s_xbrz_hit = 0, s_xbrz_ax = 0, s_xbrz_ay = 0, s_xbrz_stp = 0;
+ static int        s_has_conservative_rast = 0;
+ static int        s_scale = 1;
+ static VkImage    s_vram_img;
+@@ -1149,6 +1157,21 @@
+     if (!make_image(VK_FORMAT_R8G8B8A8_UNORM, VRAM_W, VRAM_H,
+                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                     VK_IMAGE_ASPECT_COLOR_BIT, &s_up_img, &s_up_mem, &s_up_view)) return 0;
++    if (!make_image(VK_FORMAT_R8G8B8A8_UNORM, 4096, 4096,
++                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++                    VK_IMAGE_ASPECT_COLOR_BIT, &s_xbrz_img, &s_xbrz_mem, &s_xbrz_view)) return 0;
++    {
++        VkCommandBuffer xcb = begin_oneshot();
++        img_to(xcb, s_xbrz_img, &s_xbrz_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++        VkClearColorValue zero = {{0,0,0,0}};
++        VkImageSubresourceRange xrng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
++        p_vkCmdClearColorImage(xcb, s_xbrz_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &xrng);
++        img_to(xcb, s_xbrz_img, &s_xbrz_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++        end_oneshot(xcb);
++    }
++#ifdef PS5
++    ps5_xbrz_cache_init();
++#endif
+ 
+     /* Clear raw mirror to 0 (park sampled) and stencil to 0 (park attachment). */
+     {
+@@ -1217,14 +1240,18 @@
+     sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+     sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+     if (p_vkCreateSampler(s_dev, &sci, NULL, &s_samp) != VK_SUCCESS) return vk_die("sampler failed");
++    sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
++    if (p_vkCreateSampler(s_dev, &sci, NULL, &s_xbrz_samp) != VK_SUCCESS) return vk_die("xbrz sampler failed");
+ 
+     /* Descriptor set layouts. */
+     {
+-        VkDescriptorSetLayoutBinding b = { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+-                                           VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
++        VkDescriptorSetLayoutBinding tb[2] = {
++            { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
++            { 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL } };
+         VkDescriptorSetLayoutCreateInfo ci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+-        ci.bindingCount = 1; ci.pBindings = &b;
++        ci.bindingCount = 2; ci.pBindings = tb;
+         if (p_vkCreateDescriptorSetLayout(s_dev, &ci, NULL, &s_dsl_tex) != VK_SUCCESS) return vk_die("dsl tex");
++        ci.bindingCount = 1; ci.pBindings = &tb[0];
+         if (p_vkCreateDescriptorSetLayout(s_dev, &ci, NULL, &s_dsl_blit) != VK_SUCCESS) return vk_die("dsl blit");
+         VkDescriptorSetLayoutBinding pb[2] = {
+             { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+@@ -1233,10 +1260,10 @@
+         if (p_vkCreateDescriptorSetLayout(s_dev, &ci, NULL, &s_dsl_pack) != VK_SUCCESS) return vk_die("dsl pack");
+     }
+ 
+-    /* Descriptor pool + sets: ds_tex (1) + ds_pack (1) + blit ring (BLIT_DESC_RING). */
++    /* Descriptor pool + sets: ds_tex (2 samplers) + ds_pack (1+1) + blit ring. */
+     {
+         VkDescriptorPoolSize sizes[2] = {
+-            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, BLIT_DESC_RING + 2 },
++            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, BLIT_DESC_RING + 3 },
+             { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1 } };
+         VkDescriptorPoolCreateInfo pci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+         pci.maxSets = BLIT_DESC_RING + 2; pci.poolSizeCount = 2; pci.pPoolSizes = sizes;
+@@ -1253,18 +1280,21 @@
+             ai.descriptorPool = s_dpool; ai.descriptorSetCount = 1; ai.pSetLayouts = &s_dsl_blit;
+             if (p_vkAllocateDescriptorSets(s_dev, &ai, &s_ds_blit_ring[i]) != VK_SUCCESS) return vk_die("blit set alloc");
+         }
+-        /* ds_tex: raw mirror sampled. ds_pack: hr sampled + raw storage. */
+-        VkDescriptorImageInfo raw_smp = { s_samp, s_raw_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+-        VkDescriptorImageInfo hr_smp  = { s_samp, s_vram_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+-        VkDescriptorImageInfo raw_st  = { VK_NULL_HANDLE, s_raw_view, VK_IMAGE_LAYOUT_GENERAL };
+-        VkWriteDescriptorSet w[3] = {0};
++        /* ds_tex: raw mirror (0) + 4x xBRZ atlas (1). ds_pack: hr sampled + raw storage. */
++        VkDescriptorImageInfo raw_smp  = { s_samp, s_raw_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
++        VkDescriptorImageInfo xbrz_smp = { s_xbrz_samp, s_xbrz_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
++        VkDescriptorImageInfo hr_smp   = { s_samp, s_vram_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
++        VkDescriptorImageInfo raw_st   = { VK_NULL_HANDLE, s_raw_view, VK_IMAGE_LAYOUT_GENERAL };
++        VkWriteDescriptorSet w[4] = {0};
+         w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[0].dstSet = s_ds_tex; w[0].dstBinding = 0;
+         w[0].descriptorCount = 1; w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[0].pImageInfo = &raw_smp;
+-        w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[1].dstSet = s_ds_pack; w[1].dstBinding = 0;
+-        w[1].descriptorCount = 1; w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[1].pImageInfo = &hr_smp;
+-        w[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[2].dstSet = s_ds_pack; w[2].dstBinding = 1;
+-        w[2].descriptorCount = 1; w[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; w[2].pImageInfo = &raw_st;
+-        p_vkUpdateDescriptorSets(s_dev, 3, w, 0, NULL);
++        w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[1].dstSet = s_ds_tex; w[1].dstBinding = 1;
++        w[1].descriptorCount = 1; w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[1].pImageInfo = &xbrz_smp;
++        w[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[2].dstSet = s_ds_pack; w[2].dstBinding = 0;
++        w[2].descriptorCount = 1; w[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[2].pImageInfo = &hr_smp;
++        w[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[3].dstSet = s_ds_pack; w[3].dstBinding = 1;
++        w[3].descriptorCount = 1; w[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; w[3].pImageInfo = &raw_st;
++        p_vkUpdateDescriptorSets(s_dev, 4, w, 0, NULL);
+     }
+ 
+     /* Pipeline layouts. */
+@@ -1381,7 +1411,8 @@
+     };
+     cons_rs.conservativeRasterizationMode = VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT;
+     cons_rs.extraPrimitiveOverestimationSize = 0.0f;
+-    if (s_has_conservative_rast && topo == 0) {
++    const char *cr_env = getenv("PSX_VK_CONSERVATIVE_RAST");
++    if (s_has_conservative_rast && topo == 0 && cr_env && cr_env[0] == '1') {
+         rs.pNext = &cons_rs;
+     }
+ #endif
+@@ -1598,6 +1629,13 @@
+     if (s_dsl_pack) p_vkDestroyDescriptorSetLayout(s_dev, s_dsl_pack, NULL);
+     if (s_dsl_blit) p_vkDestroyDescriptorSetLayout(s_dev, s_dsl_blit, NULL);
+     if (s_samp)     p_vkDestroySampler(s_dev, s_samp, NULL);
++#ifdef PS5
++    ps5_xbrz_cache_shutdown();
++#endif
++    if (s_xbrz_samp) { p_vkDestroySampler(s_dev, s_xbrz_samp, NULL); s_xbrz_samp = VK_NULL_HANDLE; }
++    if (s_xbrz_view) { p_vkDestroyImageView(s_dev, s_xbrz_view, NULL); s_xbrz_view = VK_NULL_HANDLE; }
++    if (s_xbrz_img)  { p_vkDestroyImage(s_dev, s_xbrz_img, NULL); s_xbrz_img = VK_NULL_HANDLE; }
++    if (s_xbrz_mem)  { p_vkFreeMemory(s_dev, s_xbrz_mem, NULL); s_xbrz_mem = VK_NULL_HANDLE; }
+     if (s_fbo)         p_vkDestroyFramebuffer(s_dev, s_fbo, NULL);
+     if (s_rpass)       p_vkDestroyRenderPass(s_dev, s_rpass, NULL);
+     if (s_vram_view)   p_vkDestroyImageView(s_dev, s_vram_view, NULL);
+@@ -2091,6 +2129,9 @@
+     if (!s_ctx_ok) return 0;
+     flush_cpu_upload();   /* displayed VRAM may include pending CPU writes */
+     flush_tex_batch(); flush_geometry(); gpu_sync();   /* drain all draws; VRAM in TRANSFER_SRC */
++#ifdef PS5
++    ps5_xbrz_cache_on_present();
++#endif
+     VkImage sc; VkCommandBuffer cb; uint32_t idx, fr;
+     if (!acquire_present(&sc, &cb, &idx, &fr)) return 1; /* frame skipped/recreated */
+ 
+@@ -2819,6 +2860,9 @@
+     if (x + w > VRAM_W) w = VRAM_W - x; if (y + h > VRAM_H) h = VRAM_H - y;
+     if (w <= 0 || h <= 0) return;
+     up_add(x, y, x + w - 1, y + h - 1);
++#ifdef PS5
++    ps5_xbrz_cache_invalidate(x, y, w, h, 0);
++#endif
+ }
+ 
+ /* Same policy as GL: skip framebuffer-sized depth24 (RGB888) transfers only;
+@@ -2903,6 +2947,9 @@
+         return;
+     }
+     up_add_transfer(x, y, w, h);   /* exact touched rects, incl. per-pixel wrap */
++#ifdef PS5
++    ps5_xbrz_cache_invalidate(x, y, w, h, 0);
++#endif
+ }
+ 
+ void vk_renderer_restage_vram_after_savestate(void) {
+@@ -2911,6 +2958,9 @@
+     rect_clear(&s_d24_skip_fb);
+     s_depth24_skip_up = 0;
+     up_add_transfer(0, 0, VRAM_W, VRAM_H);
++#ifdef PS5
++    ps5_xbrz_cache_invalidate(0, 0, VRAM_W, VRAM_H, 0);
++#endif
+     flush_cpu_upload();
+     if (gpu_display_is_depth24()) {
+         s_depth24_skip_up = 1;
+@@ -2924,6 +2974,10 @@
+             data[row * w + col] = s_vram ? s_vram[(y + row) * VRAM_W + (x + col)] : 0;
+ }
+ static void vkb_vram_write(int x, int y, uint16_t pixel) {
++#ifdef PS5
++    ps5_xbrz_cache_invalidate(x, y, 1, 1, 0);
++#endif
++
+     sw_vram_write(x, y, pixel);
+     if (!s_ctx_ok) return;
+     depth24_upload_policy();
+@@ -3221,16 +3275,108 @@
+ #define PCX(i, v) (s_pc_valid ? s_pc_x[i] : (float)(v))
+ #define PCY(i, v) (s_pc_valid ? s_pc_y[i] : (float)(v))
+ 
++
++/* PS5_VK_SEAM_EXPAND: mitre-clamped seam expansion for opaque 3D triangles at IR > 1.
++ * Bridges subdivided snow/half-pipe T-junctions (~0.2-0.45 native px) that hardware
++ * conservative rasterization (~0.5 output px = 0.083 native px at 6x) cannot span. */
++static float vk_seam_width(void) {
++    static float s_seam_native = -1.0f;
++    if (s_seam_native < 0.0f) {
++        const char *e = getenv("PSX_VK_SEAM_PX");
++        s_seam_native = (e && *e) ? (float)atof(e) : 0.28f;
++        if (s_seam_native < 0.0f) s_seam_native = 0.0f;
++        if (s_seam_native > 0.6f) s_seam_native = 0.6f;
++    }
++    return (s_scale > 1) ? s_seam_native : 0.0f;
++}
++static int vk_seam_expand(float x[3], float y[3], float e, float B[3][3]) {
++    if (e <= 0.0f) return 0;
++    const float area = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]);
++    const float abs_area = fabsf(area);
++    if (abs_area < 24.0f) return 0;
++    if (abs_area < 96.0f) e *= (abs_area - 24.0f) / 72.0f;
++    const float sgn = area > 0.0f ? 1.0f : -1.0f;
++    float nx[3], ny[3];
++    for (int k = 0; k < 3; k++) {
++        const int k1 = (k + 1) % 3;
++        const float ex = x[k1] - x[k], ey = y[k1] - y[k], l = sqrtf(ex * ex + ey * ey);
++        if (l < 1e-4f) return 0;
++        nx[k] = sgn * ey / l; ny[k] = -sgn * ex / l;
++    }
++    float ox[3], oy[3];
++    for (int k = 0; k < 3; k++) {
++        const int kp = (k + 2) % 3;
++        float mx = nx[kp] + nx[k], my = ny[kp] + ny[k];
++        const float d = 1.0f + nx[kp] * nx[k] + ny[kp] * ny[k];
++        if (d < 0.25f) {
++            const float l = sqrtf(mx * mx + my * my);
++            if (l > 1e-6f) { mx *= 2.0f / l; my *= 2.0f / l; }
++        } else { mx /= d; my /= d; }
++        ox[k] = x[k] + e * mx; oy[k] = y[k] + e * my;
++    }
++    const float inv = 1.0f / area;
++    for (int k = 0; k < 3; k++) {
++        for (int i = 0; i < 3; i++) {
++            const int i1 = (i + 1) % 3, i2 = (i + 2) % 3;
++            B[k][i] = ((x[i2] - x[i1]) * (oy[k] - y[i1]) - (y[i2] - y[i1]) * (ox[k] - x[i1])) * inv;
++        }
++    }
++    for (int k = 0; k < 3; k++) { x[k] = ox[k]; y[k] = oy[k]; }
++    return 1;
++}
++static void vk_seam_attr(const float B[3][3], float *a, int stride, int n, const float *q) {
++    float src[3][4];
++    for (int i = 0; i < 3; i++) for (int j = 0; j < n; j++) src[i][j] = a[i * stride + j];
++    for (int k = 0; k < 3; k++) {
++        float Q = 0.0f;
++        if (q) for (int i = 0; i < 3; i++) Q += B[k][i] * q[i];
++        for (int j = 0; j < n; j++) {
++            float v = 0.0f;
++            if (q && Q > 1e-12f) {
++                for (int i = 0; i < 3; i++) v += B[k][i] * q[i] * src[i][j];
++                v /= Q;
++            } else {
++                for (int i = 0; i < 3; i++) v += B[k][i] * src[i][j];
++            }
++            a[k * stride + j] = v;
++        }
++    }
++}
++static void vk_seam_q(const float B[3][3], float q[3]) {
++    float o[3];
++    for (int k = 0; k < 3; k++) { o[k] = 0.0f; for (int i = 0; i < 3; i++) o[k] += B[k][i] * q[i]; }
++    for (int k = 0; k < 3; k++) q[k] = o[k] > 1e-9f ? o[k] : q[k];
++}
++
+ static void vkb_draw_flat_triangle(int x0,int y0,int x1,int y1,int x2,int y2,uint16_t c){
+     geo_prim_begin();
+     float col[3]; col555(c, col);
+-    tri3(PCX(0,x0),PCY(0,y0),col, PCX(1,x1),PCY(1,y1),col, PCX(2,x2),PCY(2,y2),col);
++    float x[3] = { PCX(0,x0), PCX(1,x1), PCX(2,x2) };
++    float y[3] = { PCY(0,y0), PCY(1,y1), PCY(2,y2) };
++    if (!s_semi_en && s_pc_valid && s_scale > 1) {
++        float B[3][3];
++        vk_seam_expand(x, y, vk_seam_width(), B);
++    }
++    tri3(x[0],y[0],col, x[1],y[1],col, x[2],y[2],col);
+     precise_consumed();
+ }
+ static void vkb_draw_gouraud_triangle(int x0,int y0,uint16_t c0,int x1,int y1,uint16_t c1,int x2,int y2,uint16_t c2){
+     geo_prim_begin();
+-    float a[3],b[3],cc[3]; col555(c0,a); col555(c1,b); col555(c2,cc);
+-    tri3(PCX(0,x0),PCY(0,y0),a, PCX(1,x1),PCY(1,y1),b, PCX(2,x2),PCY(2,y2),cc);
++    float col[9];
++    col555(c0,&col[0]); col555(c1,&col[3]); col555(c2,&col[6]);
++    float x[3] = { PCX(0,x0), PCX(1,x1), PCX(2,x2) };
++    float y[3] = { PCY(0,y0), PCY(1,y1), PCY(2,y2) };
++    if (!s_semi_en && s_pc_valid && s_scale > 1) {
++        float B[3][3];
++        if (vk_seam_expand(x, y, vk_seam_width(), B)) {
++            vk_seam_attr(B, col, 3, 3, NULL);
++            for (int i = 0; i < 9; i++) {
++                if (col[i] < 0.0f) col[i] = 0.0f;
++                if (col[i] > 1.0f) col[i] = 1.0f;
++            }
++        }
++    }
++    tri3(x[0],y[0],&col[0], x[1],y[1],&col[3], x[2],y[2],&col[6]);
+     precise_consumed();
+ }
+ /* Full-screen-overlay wide pass (pause gray-filter / load fade): draw a flat
+@@ -3402,6 +3548,7 @@
+                                   uint16_t clut_x, uint16_t clut_y, int rawtex,
+                                   int semi, const int *lim) {
+     if (!s_ready) return;
++    const int is_poly = (lim == NULL);
+     int lim_buf[4];
+     int uv_buf[6];
+     if (!lim) {
+@@ -3449,15 +3596,48 @@
+         vp[1] = s_pc_valid ? s_pc_y[i] : (float)ys[i];
+         vp[2] = (float)us[i];   vp[3] = (float)vs[i];
+         vp[4] = col[i*3+0];     vp[5] = col[i*3+1];     vp[6] = col[i*3+2]; vp[7] = 1.0f;
+-        vp[8]  = (float)base_x;  vp[9]  = (float)base_y;
+-        vp[10] = (float)clut_x;  vp[11] = (float)clut_y;
+-        vp[12] = (float)depth;   vp[13] = (float)rawtex;
++        if (!is_poly && s_xbrz_hit) {
++            vp[8]  = (float)s_xbrz_ax; vp[9]  = (float)s_xbrz_ay;
++            vp[10] = (float)clut_x;    vp[11] = (float)clut_y;
++            vp[12] = (float)depth;     vp[13] = (float)((rawtex ? 1 : 0) | 2 | 4 | (s_xbrz_stp ? 8 : 0));
++        } else {
++            vp[8]  = (float)base_x;  vp[9]  = (float)base_y;
++            vp[10] = (float)clut_x;  vp[11] = (float)clut_y;
++            vp[12] = (float)depth;   vp[13] = (float)((rawtex ? 1 : 0) | (is_poly ? 0 : 2));
++        }
+         vp[14] = (float)lim[0];  vp[15] = (float)lim[1];
+         vp[16] = (float)lim[2];  vp[17] = (float)lim[3];
+         vp[18] = s_pq_valid ? s_pq[i] : 0.0f;   /* a_q; 0 = affine */
+         if (xs[i] < bx0) bx0 = xs[i]; if (xs[i] > bx1) bx1 = xs[i];
+         if (ys[i] < by0) by0 = ys[i]; if (ys[i] > by1) by1 = ys[i];
+     }
++    if (is_poly && semi < 0 && s_scale > 1 && (s_pc_valid || s_pq_valid)) {
++        float *v0 = s_tmap[s_tbase + s_tcount + 0].v;
++        float *v1 = s_tmap[s_tbase + s_tcount + 1].v;
++        float *v2 = s_tmap[s_tbase + s_tcount + 2].v;
++        float x[3] = { v0[0], v1[0], v2[0] };
++        float y[3] = { v0[1], v1[1], v2[1] };
++        float B[3][3];
++        if (vk_seam_expand(x, y, vk_seam_width(), B)) {
++            float uv[6]  = { v0[2], v0[3], v1[2], v1[3], v2[2], v2[3] };
++            float rgb[9] = { v0[4], v0[5], v0[6], v1[4], v1[5], v1[6], v2[4], v2[5], v2[6] };
++            float q[3]   = { v0[18], v1[18], v2[18] };
++            vk_seam_attr(B, uv, 2, 2, s_pq_valid ? q : NULL);
++            vk_seam_attr(B, rgb, 3, 3, NULL);
++            if (s_pq_valid) vk_seam_q(B, q);
++            float *vs_arr[3] = { v0, v1, v2 };
++            for (int i = 0; i < 3; i++) {
++                vs_arr[i][0] = x[i]; vs_arr[i][1] = y[i];
++                vs_arr[i][2] = uv[i*2+0]; vs_arr[i][3] = uv[i*2+1];
++                for (int c = 0; c < 3; c++) {
++                    float cv = rgb[i*3+c];
++                    vs_arr[i][4+c] = cv < 0.0f ? 0.0f : (cv > 1.0f ? 1.0f : cv);
++                }
++                if (s_pq_valid) vs_arr[i][18] = q[i];
++            }
++            bx0 -= 1; by0 -= 1; bx1 += 1; by1 += 1;
++        }
++    }
+     s_tcount += 3;
+     /* A sub-pixel-corrected vertex lies in [int, int+1) of the integer position
+      * it was rounded from, so widen the readback rect by one pixel. */
+@@ -3466,9 +3646,65 @@
+     if (bx0 < s_da_x1) bx0 = s_da_x1; if (by0 < s_da_y1) by0 = s_da_y1;
+     if (bx1 > s_da_x2) bx1 = s_da_x2; if (by1 > s_da_y2) by1 = s_da_y2;
+     rect_add(&s_pack_dirty, bx0, by0, bx1, by1);
++#ifdef PS5
++    ps5_xbrz_cache_invalidate(bx0, by0, bx1 - bx0 + 1, by1 - by0 + 1, 1);
++#endif
+     s_gpu_dirty = 1;
+ }
+ 
++#ifdef PS5
++static void vk_xbrz_flush_uploads(void) {
++    if (!s_ready || !s_xbrz_img || !ps5_xbrz_cache_has_pending_uploads()) return;
++    Ps5XbrzUpload ups[16];
++    int n = 0, any_reset = 0;
++    size_t total_bytes = 0;
++    while (n < 16) {
++        int rst = 0;
++        if (!ps5_xbrz_cache_pop_upload(&ups[n], &rst)) break;
++        if (rst) any_reset = 1;
++        total_bytes += ((size_t)ups[n].dst_w * (size_t)ups[n].dst_h * 4u + 15u) & ~15u;
++        n++;
++    }
++    if (n == 0) return;
++    flush_tex_batch();
++    if (any_reset) gpu_sync();
++
++    VkBuffer sbuf; VkDeviceMemory smem; void *smap;
++    if (!make_staging((VkDeviceSize)total_bytes, &sbuf, &smem, &smap)) {
++        for (int i = 0; i < n; i++) free(ups[i].pixels);
++        return;
++    }
++    VkBufferImageCopy copies[16];
++    memset(copies, 0, sizeof copies);
++    size_t off = 0;
++    for (int i = 0; i < n; i++) {
++        size_t sz = (size_t)ups[i].dst_w * (size_t)ups[i].dst_h * 4u;
++        memcpy((uint8_t *)smap + off, ups[i].pixels, sz);
++        copies[i].bufferOffset = (VkDeviceSize)off;
++        copies[i].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++        copies[i].imageSubresource.layerCount = 1;
++        copies[i].imageOffset.x = ups[i].atlas_x;
++        copies[i].imageOffset.y = ups[i].atlas_y;
++        copies[i].imageExtent.width  = (uint32_t)ups[i].dst_w;
++        copies[i].imageExtent.height = (uint32_t)ups[i].dst_h;
++        copies[i].imageExtent.depth  = 1;
++        off += (sz + 15u) & ~15u;
++    }
++    VkCommandBuffer cb = begin_oneshot();
++    img_to(cb, s_xbrz_img, &s_xbrz_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++    if (any_reset) {
++        VkClearColorValue zero = {{0,0,0,0}};
++        VkImageSubresourceRange rng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
++        p_vkCmdClearColorImage(cb, s_xbrz_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &rng);
++    }
++    p_vkCmdCopyBufferToImage(cb, sbuf, s_xbrz_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)n, copies);
++    img_to(cb, s_xbrz_img, &s_xbrz_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++    end_oneshot(cb);
++    defer_staging(sbuf, smem);
++    for (int i = 0; i < n; i++) ps5_xbrz_cache_finish_upload(&ups[i]);
++}
++#endif
++
+ static void gpu_textured_rect(int x,int y,int w,int h, int u0,int v0,int u1,int v1,
+                               uint16_t clut_x,uint16_t clut_y,uint16_t tp,int semi) {
+     if (w <= 0 || h <= 0) return;
+@@ -3480,12 +3716,26 @@
+     int lim[4];
+     psx_uv_rect_limits(u0, v0, u1, v1, lim);
+     psx_uv_rect_mirror_offset(&u0, &v0, &u1, &v1);
++    s_xbrz_hit = 0;
++#ifdef PS5
++    if (s_texfilter == 3 && (s_tw_mask_x | s_tw_mask_y) == 0 && s_vram) {
++        if (ps5_xbrz_cache_has_pending_uploads()) vk_xbrz_flush_uploads();
++        int sw = lim[2] - lim[0] + 1, sh = lim[3] - lim[1] + 1;
++        if (w * 2 >= sw && h * 2 >= sh) {
++            int bx = (tp & 0xF) * 64, by = ((tp >> 4) & 1) * 256;
++            int dep = (tp >> 7) & 3; if (dep > 2) dep = 2;
++            s_xbrz_hit = ps5_xbrz_cache_lookup(s_vram, bx, by, dep, clut_x, clut_y, lim,
++                                               &s_xbrz_ax, &s_xbrz_ay, &s_xbrz_stp);
++        }
++    }
++#endif
+     int xs1[3]={x, x+w, x},    ys1[3]={y, y, y+h};
+     int us1[3]={u0,u1,u0},     vs1[3]={v0,v0,v1};
+     gpu_textured_triangle(xs1,ys1,us1,vs1,col,tp,clut_x,clut_y,s_mod_raw,semi,lim);
+     int xs2[3]={x+w, x, x+w},  ys2[3]={y, y+h, y+h};
+     int us2[3]={u1,u0,u1},     vs2[3]={v0,v1,v1};
+     gpu_textured_triangle(xs2,ys2,us2,vs2,col,tp,clut_x,clut_y,s_mod_raw,semi,lim);
++    s_xbrz_hit = 0;
+ }
+ 
+ static void vkb_draw_textured_triangle(int x0,int y0,int u0,int v0,int x1,int y1,int u1,int v1,
+@@ -3525,6 +3775,9 @@
+     if (sy + h > VRAM_H) h = VRAM_H - sy;
+     if (dy + h > VRAM_H) h = VRAM_H - dy;
+     if (w <= 0 || h <= 0) return;
++#ifdef PS5
++    ps5_xbrz_cache_invalidate(dx, dy, w, h, 1);
++#endif
+     s_perf_cur.copy_rects++;
+     int S = s_scale;
+ 

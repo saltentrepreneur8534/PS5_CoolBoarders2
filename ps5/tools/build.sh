@@ -6,6 +6,7 @@ root=$(dirname "$ps5")
 upstream="${CB2_SRC_DIR:-$root/.deps/cb2-upstream}"
 vulkan=$(cd -- "${PS5_VULKAN_DIR:-$root/../PS5_Vulkan}" && pwd)
 sdl=$(bash "$ps5/tools/setup-sdl.sh")
+bash "$ps5/tools/setup-xbrz.sh" >/dev/null
 sdk="$vulkan/.deps/native/ps5-payload-sdk"
 build="${PS5_BUILD_DIR:-$root/build/game}"
 ninja=$(command -v ninja)

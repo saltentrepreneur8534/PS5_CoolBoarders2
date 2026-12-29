@@ -17,10 +17,12 @@ add_library(ps5_platform STATIC
     "${ps5}/src/platform.c"
     "${ps5}/src/shims.c"
     "${ps5}/src/startup.c"
+    "${ps5}/src/ps5_xbrz_cache.c"
 )
 set_target_properties(ps5_platform PROPERTIES C_EXTENSIONS ON ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 target_include_directories(ps5_platform PUBLIC "${ps5}/src")
 target_include_directories(ps5_platform PRIVATE "${SDL_DIR}/include")
+target_include_directories(ps5_platform PRIVATE "${PS5_PORT_DIR}/.deps/xbrz-ps5/include")
 file(READ "${ps5}/sce_sys/param.json" param_json)
 string(JSON PS5_TITLE_NAME GET "${param_json}" localizedParameters en-US titleName)
 target_compile_definitions(ps5_platform PRIVATE "PS5_TITLE_NAME=\"${PS5_TITLE_NAME}\"")
@@ -68,6 +70,8 @@ function(ps5_late_fixes)
         add_dependencies(psx-runtime ps5_platform)
         set_property(TARGET psx-runtime APPEND PROPERTY LINK_DEPENDS "${ps5_platform_archive}")
         set_target_properties(psx-runtime PROPERTIES C_EXTENSIONS ON OUTPUT_NAME "cb2_ps5" ENABLE_EXPORTS OFF)
+        target_link_libraries(psx-runtime PRIVATE "${PS5_PORT_DIR}/.deps/xbrz-ps5/lib/libxbrz.a")
+        target_include_directories(psx-runtime PRIVATE "${ps5}/src")
     endif()
 endfunction()
 cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL ps5_late_fixes)

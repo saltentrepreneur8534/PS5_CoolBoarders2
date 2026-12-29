@@ -2,6 +2,22 @@
 
 All notable changes to **PS5_CoolBoarders2** (`PPSA99396`) are documented in this file.
 
+## [0.3.0] - 2026-12-29
+
+Motion flicker elimination, geometry seam tightening, and Zen 2 4x xBRZ 1.9 2D/UI upscaling for **Cool Boarders 2 (USA, SCUS-94358)** on PlayStation 5.
+
+### Added
+- **Zen 2 4x xBRZ 1.9 Texture Cache (`ps5/src/ps5_xbrz_cache.c`, `ps5/tools/setup-xbrz.sh`, `licenses/xBRZ-License.txt`):** Async 4-thread Zen 2 xBRZ 1.9 (ABGR8888) upscaler backed by a persistent `4096x4096` Vulkan RGBA8 atlas (`set = 0, binding = 1`) for 2D menus, HUD, fonts, and icons. Includes 16x16 VRAM generation tracking, 1-px RGB border dilation into transparent texels (zero dark alpha haloing), mixed-STP fallback, and a mutation churn guard so worker CPU settles near `~0%` after course load.
+- **Explicit 2D/3D Filtering Split (`geo_tex.frag`, `gpu_vk_renderer.c`):** Packs an explicit `is_2d` / `is_xbrz` flag into `a_raw` (zero vertex-stride change) so 2D UI routes through the 4x xBRZ cache while 3D slopes, boarders, and props stay locked on shimmer-free anisotropic filtering even when PGXP `a_q` drops out.
+- **Area-Gated Vulkan Seam Expansion (`gpu_vk_renderer.c`):** Ported mitre-clamped `vk_seam_expand()` (`0.28` native px default, `PSX_VK_SEAM_PX` override) for opaque 3D terrain/half-pipe triangles with barycentric UV/RGB/`q` extrapolation to seal subdivided snow T-junctions without bloating tiny character triangles.
+- **Automated Patcher & Release Gate (`#13`):** Added `ps5/patches/v0.3.0-flicker-seam-xbrz.patch` and idempotent section `#13` to `ps5/tools/apply-ps5-patches.py`, wired `setup-xbrz.sh` into `ps5/tools/build.sh`, and bundled `libxbrz.a` + `xBRZ-License.txt` with `v0.3.0` object verification in `ps5/tools/package-builder-kit.sh`.
+
+### Fixed
+- **3D Slope & Character Motion Flicker (`geo_tex.frag`, `gpu_vk_renderer.c`):** Eliminated the `0.5 -> 1.0` nearest-neighbor dead zone in `u_filter == 3`, replaced integer-snapping anisotropic minification with a fixed 4-tap continuous bilinear-tapped `aniso_bilerp`, and gated hardware conservative rasterization off by default (`PSX_VK_CONSERVATIVE_RAST=1` opt-in) to stop grazing sliver flashes on rotating character and object models.
+- **Present Pass Shimmer (`present.frag`):** Suppressed CAS sharpening on FXAA-detected edges (`(1.0 - edge_blend)` delta weighting) and tightened the alpine snow bloom threshold (`0.86`, lower gain) so bright moving slopes stay clean at 4K.
+
+---
+
 ## [0.2.1] - 2026-12-28
 
 Extended-session performance and audio stability fix for **Cool Boarders 2 (USA, SCUS-94358)** on PlayStation 5.

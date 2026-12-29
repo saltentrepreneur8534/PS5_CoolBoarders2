@@ -570,11 +570,13 @@ overhaul_patch = ps5_src.parent / "patches" / "v0.2.0-4k-radv-overhaul.patch"
 if not overhaul_patch.is_file():
     raise SystemExit(f"ERROR: missing patch file: {overhaul_patch}")
 
-rev_chk = subprocess.run(
+vk_probe = psx_root / "runtime/src/gpu_vk_renderer.c"
+if vk_probe.exists() and "PS5_XBRZ_ATLAS_HOOK" in vk_probe.read_text(encoding="utf-8"):
+    print("ALREADY PATCHED: psxrecomp (v0.2.0-4k-radv-overhaul.patch; superseded by v0.3.0)")
+elif subprocess.run(
     ["git", "apply", "--check", "--reverse", "--whitespace=nowarn", str(overhaul_patch)],
     cwd=psx_root, capture_output=True, text=True, check=False,
-)
-if rev_chk.returncode == 0:
+).returncode == 0:
     print("ALREADY PATCHED: psxrecomp (v0.2.0-4k-radv-overhaul.patch)")
 else:
     fwd_chk = subprocess.run(
@@ -681,3 +683,14 @@ if vk_c.exists():
         vk_new = vk_orig.replace(old_block, new_block, 1).replace(old_reset, new_reset, 1).replace(old_destroy, new_destroy, 1)
         vk_c.write_text(vk_new, encoding="utf-8")
         print(f"PATCHED: {vk_c.relative_to(upstream)} (PS5_WORK_CB_REUSE_FIX)")
+
+# 13. v0.3.0 Flicker, Geometry Seam & Zen 2 4x xBRZ 1.9 Cache Overhaul
+v030_patch = pathlib.Path(__file__).resolve().parent.parent / "patches" / "v0.3.0-flicker-seam-xbrz.patch"
+if vk_c.exists() and v030_patch.exists():
+    vk_cur = vk_c.read_text(encoding="utf-8")
+    if "PS5_XBRZ_ATLAS_HOOK" in vk_cur:
+        print(f"ALREADY PATCHED: {vk_c.relative_to(upstream)} (v0.3.0-flicker-seam-xbrz)")
+    else:
+        import subprocess as _sp
+        _sp.run(["patch", "-p1", "--forward", "-i", str(v030_patch)], cwd=str(upstream), check=True)
+        print("PATCHED: v0.3.0-flicker-seam-xbrz.patch (seam expand + 3D aniso + 4x xBRZ atlas)")

@@ -39,6 +39,7 @@ for req in \
     "$game_build/psx_execution/psx-runtime/profile.h" \
     "$game_build/cb2_ps5.execution.json" \
     "$game_build/libps5_platform.a" \
+    "$root/.deps/xbrz-ps5/lib/libxbrz.a" \
     "$game_build/_deps/sdl3-build/libSDL3.a" \
     "$game_build/libpsx_texture_image_decode.a" \
     "$game_build/_deps/psx_libchdr-build/libchdr-static.a" \
@@ -114,6 +115,7 @@ if (( obj_count < 100 )); then
 fi
 
 cp "$game_build/libps5_platform.a" "$stage/prebuilt/libs/"
+cp "$root/.deps/xbrz-ps5/lib/libxbrz.a" "$stage/prebuilt/libs/"
 cp "$game_build/_deps/sdl3-build/libSDL3.a" "$stage/prebuilt/libs/"
 cp "$game_build/libpsx_texture_image_decode.a" "$stage/prebuilt/libs/"
 cp "$game_build/_deps/psx_libchdr-build/libchdr-static.a" "$stage/prebuilt/libs/"
@@ -451,7 +453,8 @@ bash "$KIT/ps5/tools/link-title.sh" \
     "$KIT/prebuilt/libs/libchdr-lzma.a" \
     "$KIT/prebuilt/libs/libminiz.a" \
     "$KIT/prebuilt/libs/libzstd.a" \
-    "$KIT/prebuilt/libs/libwebpdecoder.a"
+    "$KIT/prebuilt/libs/libwebpdecoder.a" \
+    "$KIT/prebuilt/libs/libxbrz.a"
 
 APP="$KIT/dist/PPSA99396"
 mkdir -p "$APP/assets" "$APP/bios" "$APP/disc" "$APP/mods" "$APP/saves"
@@ -496,7 +499,19 @@ grep -aFq 'conservative_rast' "$stage/prebuilt/runtime/psxrecomp/runtime/src/gpu
     echo "ERROR: staged gpu_vk_renderer.c.o is missing 4K RADV overhaul" >&2; exit 1; }
 grep -aFq 's_work_cb_handle' "$stage/prebuilt/runtime/psxrecomp/runtime/src/gpu_vk_renderer.c.o" || {
     echo "ERROR: staged gpu_vk_renderer.c.o is missing PS5_WORK_CB_REUSE_FIX" >&2; exit 1; }
-echo "Release gate PASSED: 16:9/6x game.toml + frustum + 4K RADV objects verified"
+grep -aFq 'PSX_VK_SEAM_PX' "$stage/prebuilt/runtime/psxrecomp/runtime/src/gpu_vk_renderer.c.o" || {
+    echo "ERROR: staged gpu_vk_renderer.c.o is missing v0.3.0 seam expansion" >&2; exit 1; }
+grep -aFq 'PSX_VK_CONSERVATIVE_RAST' "$stage/prebuilt/runtime/psxrecomp/runtime/src/gpu_vk_renderer.c.o" || {
+    echo "ERROR: staged gpu_vk_renderer.c.o is missing v0.3.0 conservative_rast gate" >&2; exit 1; }
+grep -aFq 'ps5_xbrz_cache_init' "$stage/prebuilt/runtime/psxrecomp/runtime/src/gpu_vk_renderer.c.o" || {
+    echo "ERROR: staged gpu_vk_renderer.c.o is missing v0.3.0 xBRZ atlas hook" >&2; exit 1; }
+grep -aFq 'ps5_xbrz_cache_init' "$stage/prebuilt/libs/libps5_platform.a" || {
+    echo "ERROR: staged libps5_platform.a is missing ps5_xbrz_cache" >&2; exit 1; }
+[[ -f "$stage/prebuilt/libs/libxbrz.a" ]] || {
+    echo "ERROR: staged prebuilt/libs/libxbrz.a missing" >&2; exit 1; }
+[[ -f "$stage/licenses/xBRZ-License.txt" ]] || {
+    echo "ERROR: staged licenses/xBRZ-License.txt missing" >&2; exit 1; }
+echo "Release gate PASSED: 16:9/6x + frustum + 4K RADV + v0.3.0 seam/flicker/4x-xBRZ verified"
 
 # 9. Windows WSL2 double-click launcher (space-safe via WSLENV)
 cat > "$stage/build.cmd" <<'BUILDCMD'
